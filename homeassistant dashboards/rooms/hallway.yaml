@@ -133,6 +133,7 @@ views:
 
       - kind: vacuum
         name: Roborock Q Revo
+        grow: 1                # fills the column under climate-all
         entity: vacuum.roborock_q_revo
         status: sensor.roborock_q_revo_status
         battery: sensor.roborock_q_revo_battery

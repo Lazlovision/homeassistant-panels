@@ -28,11 +28,15 @@ async function run() {
 
   // TARGET dashboard path. Defaults to office-panel (v6); pass another as the
   // first argument, e.g. `node take_test_snap.js office-v7`.
+  // Optional 2nd/3rd args set the viewport, for previewing the TSS-1070:
+  //   node take_test_snap.js hallway-v7 1920 1200
   const dashPath = (process.argv[2] || 'office-panel').replace(/^\/+/, '');
+  const vpW = parseInt(process.argv[3] || '1280', 10);
+  const vpH = parseInt(process.argv[4] || '800', 10);
   const chrome = spawn(chromePath, [
     '--headless=new',
     '--remote-debugging-port=9222',
-    '--window-size=1280,800',
+    `--window-size=${vpW},${vpH}`,
     '--force-device-scale-factor=1',
     '--no-first-run',
     '--no-default-browser-check',
@@ -163,7 +167,7 @@ async function run() {
   ws.send(JSON.stringify({ id: 3, method: 'Runtime.evaluate', params: { expression: fixLayoutJs, returnByValue: true } }));
   await new Promise(r => setTimeout(r, 1200));
 
-  ws.send(JSON.stringify({ id: 4, method: 'Emulation.setDeviceMetricsOverride', params: { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false } }));
+  ws.send(JSON.stringify({ id: 4, method: 'Emulation.setDeviceMetricsOverride', params: { width: vpW, height: vpH, deviceScaleFactor: 1, mobile: false } }));
   await new Promise(r => setTimeout(r, 500));
 
   ws.send(JSON.stringify({ id: 5, method: 'Page.captureScreenshot', params: { format: 'png' } }));

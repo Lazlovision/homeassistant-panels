@@ -715,8 +715,13 @@ class LightsSection extends Section {
 
     let text = lit ? pct + '%' : 'OFF';
     // Nanoleaf-style fixtures surface the running effect alongside the level.
+    // Many lights report effect "off"/"none" to mean "no effect" — showing that
+    // reads as "off · 75%", which is nonsense on a lamp that is clearly on.
     if (lit && ent && ent.attributes && ent.attributes.effect) {
-      text = ent.attributes.effect + ' • ' + pct + '%';
+      const fx = String(ent.attributes.effect);
+      if (['off', 'none', 'solid', ''].indexOf(fx.toLowerCase()) === -1) {
+        text = fx + ' • ' + pct + '%';
+      }
     }
 
     setText(row.readout, text);
