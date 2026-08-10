@@ -38,7 +38,9 @@ through an explicit `power:` config key with the same note.
 **A live Plex token was hardcoded in the dashboard YAML and committed to a public-remote git
 repository.**
 
-- Token `zcCxbxiYD4tGkbm7easY` at `:1965`, inside the media bar's Plex metadata fetch.
+- Token `zcCx…easY` (redacted here — full value is in commit `a01fdcd`, which is why
+  rotation, not history rewrite, is the fix) at `:1965`, inside the media bar's Plex
+  metadata fetch.
 - Introduced in commit `a01fdcd` ("Fix media bar: restore direct Plex fetch with real token")
   and pushed to `github.com/Lazlovision/homeassistant-panels`.
 - `AGENTS.md` §7 claimed this value was `YOUR_PLEX_TOKEN`. It was not.
