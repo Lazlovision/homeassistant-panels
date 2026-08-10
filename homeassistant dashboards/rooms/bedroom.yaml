@@ -1,0 +1,116 @@
+# ============================================================================
+# Bedroom panel — V7 (room-panel-card)
+# Target: Crestron TSS-770, 1280x800  ·  Deploy: python scratch/deploy_panel.py bedroom
+#
+# The simplest room. No `air` section at all — sections are optional, so
+# omitting one is the whole change. Entity IDs verified against live HA
+# 2026-08-10.  UNTESTED ON HARDWARE — no bedroom panel installed yet.
+# ============================================================================
+kiosk_mode:
+  kiosk: true
+  hide_header: true
+  hide_sidebar: true
+
+title: Bedroom V7
+path: bedroom-v7
+
+views:
+- title: Bedroom
+  path: bedroom-v7
+  type: panel
+  badges: []
+  cards:
+  - type: custom:room-panel-card
+    theme: auto
+
+    screensaver:
+      idle: 180
+      climate: climate.air_conditioner_bedroom_climate
+      weather: weather.forecast_home
+
+    sections:
+      header:
+      - kind: header
+        name: Bedroom
+        clock: true
+      - kind: weather
+        entity: weather.forecast_home
+        outside: sensor.air_conditioner_bedroom_outside_air_temp
+      # No `air` section: this room has no purifier. Nothing else changes.
+
+      left:
+      - kind: scenes
+        items:
+        - name: WAKE
+          icon: mdi:weather-sunset-up
+          match:
+          - entity: light.master_bedroom_main_lights
+            state: 'on'
+          actions:
+          - service: light.turn_on
+            data: { entity_id: light.master_bedroom_main_lights, brightness_pct: 100 }
+          - service: climate.set_temperature
+            data:
+              entity_id: climate.air_conditioner_bedroom_climate
+              hvac_mode: cool
+              temperature: 22
+
+        - name: READ
+          icon: mdi:book-open-page-variant-outline
+          actions:
+          - service: light.turn_on
+            data: { entity_id: light.master_bedroom_main_lights, brightness_pct: 40 }
+          - service: light.turn_off
+            data: { entity_id: light.master_bedroom_closet_light }
+
+        - name: SLEEP
+          icon: mdi:moon-waning-crescent
+          match:
+          - entity: light.master_bedroom_main_lights
+            state: 'off'
+          - entity: light.master_bedroom_closet_light
+            state: 'off'
+          actions:
+          - service: light.turn_off
+            data:
+              entity_id:
+              - light.master_bedroom_main_lights
+              - light.master_bedroom_closet_light
+              - light.master_bathroom_vanity_lights
+          - service: climate.set_temperature
+            data:
+              entity_id: climate.air_conditioner_bedroom_climate
+              temperature: 22.5
+
+      - kind: lights
+        scroll: false
+        grow: 1
+        items:
+        - entity: light.master_bedroom_main_lights
+          name: Ceiling
+          icon: mdi:ceiling-light
+        - entity: light.master_bedroom_closet_light
+          name: Closet
+          icon: mdi:hanger
+          accent: '#FF9F0A'
+        # Through the walk-in closet. Remove this entry if you would rather the
+        # bathroom stayed off the bedroom panel.
+        - entity: light.master_bathroom_vanity_lights
+          name: Bathroom
+          icon: mdi:mirror
+          accent: '#30D158'
+
+      right:
+      - kind: climate
+        name: Bedroom AC
+        grow: 1
+        entity: climate.air_conditioner_bedroom_climate
+        outside: sensor.air_conditioner_bedroom_outside_air_temp
+        power: sensor.air_conditioner_living_room_input_power   # whole-system draw, see AUDIT.md §A1b
+        vane: select.air_conditioner_bedroom_vertical_vane
+        night_mode: switch.air_conditioner_bedroom_night_mode
+        min: 16
+        max: 30
+        step: 0.5
+
+      # No media player in the bedroom, so no dock section. The layout closes up.

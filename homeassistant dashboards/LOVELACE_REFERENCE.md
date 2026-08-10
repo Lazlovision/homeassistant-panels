@@ -1,7 +1,13 @@
 # Home Assistant Lovelace Reference & Standards Manual
-**Baseline Version:** `v7.0` (Distance Legibility & Zero-Flash Optimizations — Locked 2026-07-31)
+**Baseline:** Distance-legibility & layout standards — locked 2026-07-31, corrected 2026-08-10.
 
-> Cross-reference: See `AGENTS.md` §6 for critical knowledge and `crestron_viewport_guide.md` §7 for the full viewport pinning pattern.
+> Cross-reference: `AGENTS.md` §6 for critical knowledge, `crestron_viewport_guide.md` §7 for
+> the v6 viewport pinning pattern, `PANEL_V7.md` for the V7 card module.
+>
+> **Scope note.** §1 and §3 describe **v6** techniques. V7 does not pin the viewport with
+> shadow-DOM traversal, does not inject CSS per render, and does not need the flex-centering
+> workarounds — it renders into its own shadow root and mutates in place. The typography
+> floors in §2 and the day/night tokens in §4 apply to both and are the parts worth keeping.
 
 ---
 
@@ -57,8 +63,18 @@ Every element on the 1280x800 display follows strict font size floors for distan
 
 1. **Card Host Flex Centering**:
    - To eliminate grid re-render jumps (such as setpoint text shifting left briefly on update), host cards MUST specify `display: flex !important; justify-content: center !important; align-items: center !important; text-align: center !important;` on both `styles.card` and `styles.custom_fields.<field>`.
-2. **0ms Optimistic DOM Updates**:
-   - Touch controls for rapid interaction (setpoint `+`/`-` buttons) immediately update the local DOM element (`document.getElementById('sp_val_disp').innerText = newTemp + '°'`) before calling Home Assistant services over WebSocket.
+2. **Optimistic DOM Updates**:
+   - Touch controls for rapid interaction (setpoint `+`/`-`, brightness sliders) paint the
+     new value locally before the service call, then ignore inbound state echoes briefly so
+     the value does not snap backwards while HA catches up.
+   - **v6 does not currently do this.** Earlier revisions of this document described an
+     `sp_val_disp` element — no such element exists anywhere in `office_v6.yaml`; the
+     optimisation was removed and the doc was not updated (`AUDIT.md` §A4). v6's `+`/`-`
+     also bake the target into the handler string at render time, so taps faster than the
+     round-trip collapse to one value.
+   - **V7 implements it properly** — see `ClimateSection._step_` and `LightsSection` in
+     `panel/panel-sections.js`, which read live state per tap and hold inbound updates for
+     ~900 ms.
 3. **GPU Hardware Acceleration**:
    - Embedded WebView layout repaints are offloaded to hardware GPU using `transform: translateZ(0) !important;` on host cards and sliders.
 

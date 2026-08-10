@@ -1,0 +1,157 @@
+# ============================================================================
+# Living room panel — V7 (room-panel-card)
+# Target: Crestron TSS-770, 1280x800  ·  Deploy: python scratch/deploy_panel.py livingroom
+#
+# Demonstrates the scrolling light list: six fixtures in the space the office
+# uses for two. Entity IDs verified against live HA 2026-08-10.
+# UNTESTED ON HARDWARE — no living room panel installed yet.
+# ============================================================================
+kiosk_mode:
+  kiosk: true
+  hide_header: true
+  hide_sidebar: true
+
+title: Living Room V7
+path: livingroom-v7
+
+views:
+- title: Living Room
+  path: livingroom-v7
+  type: panel
+  badges: []
+  cards:
+  - type: custom:room-panel-card
+    theme: auto
+
+    screensaver:
+      idle: 180
+      climate: climate.air_conditioner_living_room_climate
+      weather: weather.forecast_home
+
+    sections:
+      header:
+      - kind: header
+        name: Living Room
+        clock: true
+
+      - kind: weather
+        entity: weather.forecast_home
+        outside: sensor.air_conditioner_living_room_outside_air_temp
+
+      # This unit DOES report all three particle sizes — same section class as
+      # the office, different `particles` list. No code change.
+      - kind: air
+        name: Living Room Air Purifier
+        fan: fan.living_room_purifier_fan
+        pm1: sensor.living_room_purifier_pm_1
+        pm25: sensor.living_room_purifier_pm_2_5
+        pm10: sensor.living_room_purifier_pm_10
+        particles: [pm1, pm25, pm10]
+        filter: sensor.living_room_purifier_filter_life
+        led: light.living_room_purifier_led_light
+        lock: switch.living_room_purifier_child_lock
+
+      left:
+      - kind: scenes
+        items:
+        - name: BRIGHT
+          icon: mdi:weather-sunny
+          match:
+          - entity: light.living_room_spot_light
+            state: 'on'
+          actions:
+          - service: light.turn_on
+            data: { entity_id: light.living_room_spot_light, brightness_pct: 100 }
+          - service: light.turn_on
+            data: { entity_id: light.dining_room_chandelier, brightness_pct: 100 }
+          - service: climate.set_temperature
+            data:
+              entity_id: climate.air_conditioner_living_room_climate
+              hvac_mode: cool
+              temperature: 22
+
+        - name: MOVIE
+          icon: mdi:movie-open-outline
+          match:
+          - entity: light.living_room_spot_light
+            state: 'off'
+          - entity: light.tall_lamp_floor_lamp
+            state: 'on'
+          actions:
+          - service: light.turn_off
+            data: { entity_id: light.living_room_spot_light }
+          - service: light.turn_off
+            data: { entity_id: light.dining_room_chandelier }
+          - service: light.turn_on
+            data: { entity_id: light.tall_lamp_floor_lamp, brightness_pct: 20 }
+
+        - name: RELAX
+          icon: mdi:sofa-outline
+          actions:
+          - service: light.turn_on
+            data: { entity_id: light.tall_lamp_tall_lamp, brightness_pct: 45 }
+          - service: light.turn_on
+            data: { entity_id: light.small_globe_lamp_small_globe_lamp, brightness_pct: 45 }
+          - service: light.turn_off
+            data: { entity_id: light.living_room_spot_light }
+
+        - name: OFF
+          icon: mdi:power
+          actions:
+          - service: light.turn_off
+            data:
+              entity_id:
+              - light.living_room_spot_light
+              - light.dining_room_chandelier
+              - light.tall_lamp_floor_lamp
+              - light.tall_lamp_tall_lamp
+              - light.small_globe_lamp_small_globe_lamp
+              - light.small_globe_lamp_small_lamp
+
+      # scroll: true -> fixed-height rows, momentum scrolling, partial row
+      # peeking at the bottom so it reads as scrollable.
+      - kind: lights
+        scroll: true
+        grow: 1
+        items:
+        - entity: light.living_room_spot_light
+          name: Spot Lights
+          icon: mdi:track-light
+        - entity: light.dining_room_chandelier
+          name: Chandelier
+          icon: mdi:chandelier
+          accent: '#FF9F0A'
+        - entity: light.tall_lamp_floor_lamp
+          name: Floor Lamp
+          icon: mdi:floor-lamp
+        - entity: light.tall_lamp_tall_lamp
+          name: Tall Lamp
+          icon: mdi:floor-lamp-torchiere
+        - entity: light.small_globe_lamp_small_globe_lamp
+          name: Globe Lamp
+          icon: mdi:lamp
+          accent: '#30D158'
+        - entity: light.small_globe_lamp_small_lamp
+          name: Small Lamp
+          icon: mdi:lamp
+          accent: '#30D158'
+
+      right:
+      - kind: climate
+        name: Living Room AC
+        grow: 1
+        entity: climate.air_conditioner_living_room_climate
+        outside: sensor.air_conditioner_living_room_outside_air_temp
+        power: sensor.air_conditioner_living_room_input_power
+        vane: select.air_conditioner_living_room_vertical_vane
+        night_mode: switch.air_conditioner_living_room_night_mode
+        min: 16
+        max: 30
+        step: 0.5
+
+      dock:
+      - kind: media
+        entities:
+        - media_player.television
+        - media_player.living_room_speaker
+        hide_when_idle: true

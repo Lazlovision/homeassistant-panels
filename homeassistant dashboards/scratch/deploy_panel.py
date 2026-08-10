@@ -1,0 +1,261 @@
+"""
+deploy_panel.py — deploy a V7 room panel.
+
+    python deploy_panel.py office
+    python deploy_panel.py livingroom bedroom
+    python deploy_panel.py --all
+    python deploy_panel.py office --js-only     # push JS, leave the config alone
+
+Does four things push_clean_v6.py cannot, which is why this exists alongside it
+rather than replacing it (see AUDIT.md "Deploy" and AGENTS.md §8):
+
+  1. copies panel/*.js into HA's www/panel/
+  2. bumps a cache-busting ?v= on the Lovelace resource — the Crestron WebView
+     caches JS hard enough that a same-URL update is simply not picked up
+  3. creates the target dashboard if it does not exist
+  4. saves the room YAML as that dashboard's config
+
+push_clean_v6.py is hardcoded to office_v6.yaml and stays the tool for v6.
+"""
+
+import argparse
+import asyncio
+import json
+import os
+import shutil
+import sys
+import time
+
+import websockets
+import yaml
+
+# ---------------------------------------------------------------------------
+
+REPO = r'f:\Homeassistant\homeassistant dashboards'
+PANEL_SRC = os.path.join(REPO, 'panel')
+ROOMS_DIR = os.path.join(REPO, 'rooms')
+SECRETS = r'f:\Homeassistant\secrets.json'
+
+# HA config share. Override with HA_CONFIG_DIR if the mount moves.
+HA_CONFIG = os.environ.get('HA_CONFIG_DIR', r'\\obelisk\docker\homeassistant')
+
+RESOURCE_URL = '/local/panel/panel-core.js'
+
+
+def load_secrets():
+    if os.path.exists(SECRETS):
+        with open(SECRETS, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    return {
+        'HA_IP': os.environ.get('HA_IP', '10.10.10.100'),
+        'HA_TOKEN': os.environ.get('HA_TOKEN', ''),
+    }
+
+
+def copy_panel_js():
+    """Copy panel/*.js -> <ha_config>/www/panel/. Returns the list of files."""
+    dest = os.path.join(HA_CONFIG, 'www', 'panel')
+    if not os.path.isdir(os.path.join(HA_CONFIG, 'www')):
+        print(f'ERROR: HA www folder not found at {HA_CONFIG}\\www')
+        print('       Set HA_CONFIG_DIR if the share is mounted elsewhere.')
+        sys.exit(1)
+    os.makedirs(dest, exist_ok=True)
+
+    copied = []
+    for name in sorted(os.listdir(PANEL_SRC)):
+        if not name.endswith('.js'):
+            continue
+        shutil.copy2(os.path.join(PANEL_SRC, name), os.path.join(dest, name))
+        copied.append(name)
+
+    if not copied:
+        print(f'ERROR: no .js files found in {PANEL_SRC}')
+        sys.exit(1)
+    print(f'Copied {len(copied)} module(s) to {dest}: ' + ', '.join(copied))
+    return copied
+
+
+def load_room(room):
+    path = os.path.join(ROOMS_DIR, f'{room}.yaml')
+    if not os.path.exists(path):
+        available = [f[:-5] for f in os.listdir(ROOMS_DIR) if f.endswith('.yaml')]
+        print(f'ERROR: no room config at {path}')
+        print('       Available rooms: ' + ', '.join(sorted(available)))
+        sys.exit(1)
+    with open(path, 'r', encoding='utf-8') as f:
+        data = yaml.safe_load(f)
+
+    url_path = data.get('path')
+    if not url_path:
+        print(f'ERROR: {path} has no top-level "path:" (the dashboard url_path)')
+        sys.exit(1)
+
+    # Rotate the view id so the WebView treats the config as new, same trick
+    # push_clean_v6.py uses.
+    stamp = int(time.time())
+    for view in data.get('views', []):
+        view['id'] = f'{room}_v7_{stamp}'
+
+    config = {
+        'title': data.get('title', room.title()),
+        'views': data['views'],
+    }
+    if data.get('kiosk_mode'):
+        config['kiosk_mode'] = data['kiosk_mode']
+
+    return url_path, data.get('title', room.title()), config
+
+
+class HA:
+    """Thin websocket client. ensure_ascii=False everywhere to preserve ° and •."""
+
+    def __init__(self, ws):
+        self.ws = ws
+        self._id = 0
+
+    async def send(self, payload):
+        self._id += 1
+        payload['id'] = self._id
+        await self.ws.send(json.dumps(payload, ensure_ascii=False))
+        while True:
+            msg = json.loads(await self.ws.recv())
+            if msg.get('id') == self._id:
+                return msg
+
+    async def resources(self):
+        res = await self.send({'type': 'lovelace/resources'})
+        return res.get('result') or []
+
+    async def dashboards(self):
+        res = await self.send({'type': 'lovelace/dashboards/list'})
+        return res.get('result') or []
+
+
+async def ensure_resource(ha, version):
+    """Register /local/panel/panel-core.js, or bump its ?v= cache-bust."""
+    target = f'{RESOURCE_URL}?v={version}'
+    for item in await ha.resources():
+        url = item.get('url', '')
+        if url.split('?')[0] == RESOURCE_URL:
+            if url == target:
+                print(f'Resource already at {target}')
+                return
+            res = await ha.send({
+                'type': 'lovelace/resources/update',
+                'resource_id': item['id'],
+                'url': target,
+                'res_type': 'module',
+            })
+            if not res.get('success'):
+                print(f'ERROR: could not update resource: {res.get("error")}')
+                sys.exit(1)
+            print(f'Resource cache-bust bumped -> {target}')
+            return
+
+    res = await ha.send({
+        'type': 'lovelace/resources/create',
+        'url': target,
+        'res_type': 'module',
+    })
+    if not res.get('success'):
+        print(f'ERROR: could not create resource: {res.get("error")}')
+        sys.exit(1)
+    print(f'Resource registered -> {target}')
+
+
+async def ensure_dashboard(ha, url_path, title):
+    for item in await ha.dashboards():
+        if item.get('url_path') == url_path:
+            return
+    # url_path must contain a hyphen or HA rejects it.
+    res = await ha.send({
+        'type': 'lovelace/dashboards/create',
+        'url_path': url_path,
+        'title': title,
+        'mode': 'storage',
+        'show_in_sidebar': True,
+        'require_admin': False,
+    })
+    if not res.get('success'):
+        print(f'ERROR: could not create dashboard "{url_path}": {res.get("error")}')
+        sys.exit(1)
+    print(f'Dashboard created: /{url_path}')
+
+
+async def save_config(ha, url_path, config):
+    res = await ha.send({
+        'type': 'lovelace/config/save',
+        'url_path': url_path,
+        'config': config,
+    })
+    if not res.get('success'):
+        print(f'ERROR: save to /{url_path} failed: {res.get("error")}')
+        sys.exit(1)
+    print(f'Saved config -> /{url_path}')
+
+    await ha.send({
+        'type': 'fire_event',
+        'event_type': 'lovelace_updated',
+        'event_data': {'url_path': url_path},
+    })
+
+
+async def main(rooms, js_only):
+    copy_panel_js()
+    # Version the resource by newest module mtime, so an unchanged deploy is a
+    # no-op and any edit forces the WebView to refetch.
+    version = int(max(
+        os.path.getmtime(os.path.join(PANEL_SRC, f))
+        for f in os.listdir(PANEL_SRC) if f.endswith('.js')
+    ))
+
+    secrets = load_secrets()
+    ha_ip = secrets.get('HA_IP', '10.10.10.100')
+    token = secrets.get('HA_TOKEN', '')
+    if not token:
+        print('ERROR: no HA_TOKEN in secrets.json or environment.')
+        sys.exit(1)
+
+    try:
+        async with websockets.connect(f'ws://{ha_ip}:8123/api/websocket', max_size=8_000_000) as ws:
+            await ws.recv()  # auth_required
+            await ws.send(json.dumps({'type': 'auth', 'access_token': token}))
+            auth = json.loads(await ws.recv())
+            if auth.get('type') != 'auth_ok':
+                print(f'ERROR: authentication failed: {auth}')
+                sys.exit(1)
+            print('Authenticated OK.')
+
+            ha = HA(ws)
+            await ensure_resource(ha, version)
+
+            if js_only:
+                print('--js-only: skipping dashboard configs.')
+            else:
+                for room in rooms:
+                    url_path, title, config = load_room(room)
+                    await ensure_dashboard(ha, url_path, title)
+                    await save_config(ha, url_path, config)
+
+    except (ConnectionRefusedError, OSError) as e:
+        print(f'ERROR: cannot reach Home Assistant at {ha_ip}:8123 — {e}')
+        sys.exit(1)
+
+    print('\nDone. Reload the panel; if it still shows the old build, power '
+          'cycle it — the WebView caches aggressively.')
+
+
+if __name__ == '__main__':
+    ap = argparse.ArgumentParser(description='Deploy a V7 room panel to Home Assistant.')
+    ap.add_argument('rooms', nargs='*', help='room name(s) matching rooms/<name>.yaml')
+    ap.add_argument('--all', action='store_true', help='deploy every room in rooms/')
+    ap.add_argument('--js-only', action='store_true', help='push modules only, leave configs untouched')
+    args = ap.parse_args()
+
+    selected = args.rooms
+    if args.all:
+        selected = sorted(f[:-5] for f in os.listdir(ROOMS_DIR) if f.endswith('.yaml'))
+    if not selected and not args.js_only:
+        ap.error('name at least one room, or pass --all / --js-only')
+
+    asyncio.run(main(selected, args.js_only))

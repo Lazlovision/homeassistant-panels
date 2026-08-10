@@ -1,0 +1,586 @@
+/**
+ * panel-base.js — shared primitives for room-panel-card
+ * ============================================================================
+ * Helpers, theme tokens, the stylesheet, and the Section base class.
+ *
+ * This module exists to break an import cycle: panel-core needs the section
+ * registry, and every section needs `Section` plus the helpers. If those lived
+ * in panel-core the two would import each other, and `class X extends Section`
+ * would evaluate while Section was still in its temporal dead zone. Everything
+ * shared lives here, both siblings import it, and the graph stays acyclic.
+ *
+ * Load order: panel-core -> panel-base -> panel-sections -> panel-core.
+ *
+ * Browser floor: Chromium 87 (Crestron TSS-770, Android 8.1 WebView).
+ * Avoided deliberately: optional chaining (?.), nullish coalescing (??),
+ * class private fields (#x) — all postdate the floor.
+ * ============================================================================
+ */
+
+export const VERSION = '7.0.0';
+
+/* ==========================================================================
+ * 1. DOM helpers
+ * ========================================================================== */
+
+/**
+ * Terse element factory. `style` takes an object, `class` a string, `text` and
+ * `html` set content; anything else becomes an attribute.
+ */
+export function h(tag, props, children) {
+  const el = document.createElement(tag);
+  if (props) {
+    for (const key in props) {
+      const val = props[key];
+      if (val === null || val === undefined) continue;
+      if (key === 'style' && typeof val === 'object') {
+        for (const s in val) el.style.setProperty(s, val[s]);
+      } else if (key === 'class') {
+        el.className = val;
+      } else if (key === 'text') {
+        el.textContent = val;
+      } else if (key === 'html') {
+        el.innerHTML = val;
+      } else {
+        el.setAttribute(key, val);
+      }
+    }
+  }
+  if (children) {
+    const list = Array.isArray(children) ? children : [children];
+    for (let i = 0; i < list.length; i++) {
+      if (list[i]) el.appendChild(list[i]);
+    }
+  }
+  return el;
+}
+
+/** An <ha-icon>. HA defines this element globally, so it works inside our shadow root. */
+export function icon(name, size, color) {
+  const el = document.createElement('ha-icon');
+  el.setAttribute('icon', name);
+  el.style.setProperty('--mdc-icon-size', size);
+  el.style.width = size;
+  el.style.height = size;
+  el.style.flexShrink = '0';
+  el.style.pointerEvents = 'none';
+  if (color) el.style.color = color;
+  return el;
+}
+
+/** Assign textContent only when it differs — avoids needless invalidation. */
+export function setText(el, value) {
+  if (el && el.textContent !== value) el.textContent = value;
+}
+
+/** Assign a style property only when it differs. */
+export function setStyle(el, prop, value) {
+  if (!el) return;
+  if (el.style.getPropertyValue(prop) !== value) el.style.setProperty(prop, value);
+}
+
+export const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+/** "1:23:45" / "4:07" from seconds. */
+export function fmtTime(sec) {
+  if (!sec || isNaN(sec) || sec <= 0) return '0:00';
+  const total = Math.floor(sec);
+  const hrs = Math.floor(total / 3600);
+  const min = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const pad = (n) => (n < 10 ? '0' + n : '' + n);
+  return hrs > 0 ? hrs + ':' + pad(min) + ':' + pad(s) : min + ':' + pad(s);
+}
+
+export function stateOf(states, id, fallback) {
+  const e = states && id ? states[id] : null;
+  return e ? e.state : fallback;
+}
+
+export function attrOf(states, id, attr, fallback) {
+  const e = states && id ? states[id] : null;
+  if (e && e.attributes && e.attributes[attr] !== undefined && e.attributes[attr] !== null) {
+    return e.attributes[attr];
+  }
+  return fallback;
+}
+
+const WEATHER_ICONS = {
+  'clear-night': 'mdi:weather-night',
+  cloudy: 'mdi:weather-cloudy',
+  exceptional: 'mdi:alert-circle-outline',
+  fog: 'mdi:weather-fog',
+  hail: 'mdi:weather-hail',
+  lightning: 'mdi:weather-lightning',
+  'lightning-rainy': 'mdi:weather-lightning-rainy',
+  partlycloudy: 'mdi:weather-partly-cloudy',
+  pouring: 'mdi:weather-pouring',
+  rainy: 'mdi:weather-rainy',
+  snowy: 'mdi:weather-snowy',
+  'snowy-rainy': 'mdi:weather-snowy-rainy',
+  sunny: 'mdi:weather-sunny',
+  windy: 'mdi:weather-windy',
+  'windy-variant': 'mdi:weather-windy-variant'
+};
+export const weatherIcon = (s) => WEATHER_ICONS[s] || 'mdi:weather-partly-cloudy';
+
+/* ==========================================================================
+ * 2. Touch
+ * ========================================================================== */
+
+/**
+ * Bind a tap handler with press feedback.
+ *
+ * Android WebView does not honour :active reliably, so scale/opacity feedback
+ * is applied explicitly (AGENTS.md §6.3).
+ *
+ * One activation path, not three. v6 bound onclick + ontouchend + ontouchstart
+ * to the same element and needed seven global debounce flags to stop
+ * double-fires; a per-element timestamp guard replaces all of it.
+ *
+ * Never filters on event.isTrusted — Crestron's native wrapper dispatches
+ * physical touches with isTrusted === false (AGENTS.md §6.14).
+ */
+export function tappable(el, handler, opts) {
+  const o = opts || {};
+  const scale = o.scale === undefined ? 0.94 : o.scale;
+  const guardMs = o.guard === undefined ? 350 : o.guard;
+  let last = 0;
+  let armed = false;
+
+  const down = () => {
+    armed = true;
+    el.style.transform = 'scale(' + scale + ')';
+    el.style.opacity = '0.6';
+  };
+  const clear = () => {
+    armed = false;
+    el.style.transform = '';
+    el.style.opacity = '';
+  };
+  const fire = (ev) => {
+    if (ev) ev.stopPropagation();
+    if (!armed) return;
+    clear();
+    const now = Date.now();
+    if (now - last < guardMs) return;
+    last = now;
+    handler(ev);
+  };
+
+  el.style.touchAction = 'manipulation';
+  el.style.webkitTapHighlightColor = 'transparent';
+  el.style.transition = 'transform 0.06s ease, opacity 0.06s ease';
+  el.style.cursor = 'pointer';
+
+  if (window.PointerEvent) {
+    el.addEventListener('pointerdown', down);
+    el.addEventListener('pointerup', fire);
+    el.addEventListener('pointercancel', clear);
+    el.addEventListener('pointerleave', clear);
+  } else {
+    el.addEventListener('touchstart', down, { passive: true });
+    el.addEventListener('touchend', fire);
+    el.addEventListener('touchcancel', clear);
+    el.addEventListener('mousedown', down);
+    el.addEventListener('mouseup', fire);
+    el.addEventListener('mouseleave', clear);
+  }
+  return el;
+}
+
+/* ==========================================================================
+ * 3. Theme
+ * ========================================================================== */
+
+export const THEMES = {
+  dark: {
+    '--bg': '#09090C',
+    '--card': 'rgba(26, 26, 36, 0.95)',
+    '--card-2': 'rgba(255, 255, 255, 0.06)',
+    '--card-3': 'rgba(255, 255, 255, 0.09)',
+    '--border': 'rgba(255, 255, 255, 0.08)',
+    '--border-2': 'rgba(255, 255, 255, 0.14)',
+    '--text': '#FFFFFF',
+    '--text-2': '#9E9EA8',
+    '--text-3': '#6E6E78',
+    '--track': 'rgba(255, 255, 255, 0.10)',
+    '--shadow': 'none',
+    '--shadow-lift': '0 8px 30px rgba(0,0,0,0.55)',
+    '--scrim': 'rgba(0, 0, 0, 0.72)'
+  },
+  light: {
+    '--bg': '#F2F2F7',
+    '--card': '#FFFFFF',
+    '--card-2': 'rgba(0, 0, 0, 0.05)',
+    '--card-3': 'rgba(0, 0, 0, 0.04)',
+    '--border': 'rgba(0, 0, 0, 0.08)',
+    '--border-2': 'rgba(0, 0, 0, 0.14)',
+    '--text': '#1C1C1E',
+    '--text-2': '#6E6E73',
+    '--text-3': '#8E8E93',
+    '--track': 'rgba(0, 0, 0, 0.08)',
+    '--shadow': '0 4px 14px rgba(0,0,0,0.05)',
+    '--shadow-lift': '0 12px 40px rgba(0,0,0,0.18)',
+    '--scrim': 'rgba(0, 0, 0, 0.45)'
+  }
+};
+
+/** Accent colours are theme-independent — they read on both backgrounds. */
+export const ACCENT = {
+  cool: '#00B0DF',
+  heat: '#FF4D4D',
+  auto: '#FF9F0A',
+  dry: '#30D158',
+  fan_only: '#A1A1A6',
+  off: '#8A8A93',
+  good: '#30D158',
+  warn: '#FF9F0A',
+  bad: '#FF4D4D',
+  primary: '#00B0DF'
+};
+
+/* ==========================================================================
+ * 4. Stylesheet — built once, adopted once
+ * ========================================================================== */
+
+export const CSS = `
+:host {
+  /* --u is 1px at a 1280px-wide viewport. Every dimension below is a multiple
+     of it, so the TSS-1070 (1920x1200, same 16:10) scales exactly 1.5x with no
+     reflow and no breakpoints. */
+  --u: calc(100vw / 1280);
+
+  --pad-x: calc(28 * var(--u));
+  --pad-t: calc(20 * var(--u));
+  --pad-b: calc(14 * var(--u));
+  --gap: calc(14 * var(--u));
+  --radius: calc(24 * var(--u));
+
+  position: fixed;
+  inset: 0;
+  display: block;
+  overflow: hidden;
+  z-index: 1;
+  background: var(--bg);
+  color: var(--text);
+  font-family: 'Hanken Grotesk', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: manipulation;
+  transform: translateZ(0);
+}
+
+* { box-sizing: border-box; }
+
+#shell {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  padding: var(--pad-t) var(--pad-x) var(--pad-b);
+  gap: var(--gap);
+  background: var(--bg);
+  transition: background-color 0.5s ease;
+}
+
+#body { display: flex; flex: 1 1 auto; min-height: 0; gap: calc(20 * var(--u)); }
+
+.region {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+  min-height: 0;
+  min-width: 0;
+}
+/* The header is the one region that lays out horizontally: room identity on
+   the left, status pills pushed to the right. */
+#region-header {
+  flex: 0 0 auto;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: calc(10 * var(--u));
+}
+#region-header > .section:first-child { margin-right: auto; }
+#region-left  { flex: 1 1 0; }
+#region-right { flex: 1.3 1 0; }
+#region-dock  { flex: 0 0 auto; }
+
+/* Sections own their paint boxes so a change inside one cannot invalidate
+   layout for its siblings. */
+.section { contain: layout style; min-height: 0; }
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  transition: background-color 0.5s ease, border-color 0.5s ease;
+}
+
+.label {
+  font-size: calc(14 * var(--u));
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--text-2);
+}
+
+.pill {
+  display: flex;
+  align-items: center;
+  gap: calc(8 * var(--u));
+  background: var(--card);
+  border: 1.5px solid var(--border);
+  box-shadow: var(--shadow);
+  padding: calc(6 * var(--u)) calc(14 * var(--u));
+  border-radius: calc(28 * var(--u));
+  flex-shrink: 0;
+}
+.pill .sep {
+  width: 1px;
+  height: calc(16 * var(--u));
+  background: var(--border-2);
+}
+
+.btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: calc(8 * var(--u));
+  background: var(--card-2);
+  border: 1px solid var(--border);
+  border-radius: calc(18 * var(--u));
+  color: var(--text);
+  font-family: inherit;
+  font-size: calc(19 * var(--u));
+  font-weight: 800;
+  outline: none;
+  padding: 0;
+}
+
+/* Slider: a 44px track with a 44px thumb — sized for a fingertip at arm's
+   length, not a mouse pointer. */
+.slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: calc(44 * var(--u));
+  background: var(--track);
+  border-radius: calc(22 * var(--u));
+  outline: none;
+  margin: 0;
+  touch-action: manipulation;
+}
+.slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: calc(44 * var(--u));
+  height: calc(44 * var(--u));
+  border-radius: 50%;
+  background: var(--thumb, #00B0DF);
+  border: calc(2 * var(--u)) solid #FFFFFF;
+  box-shadow: 0 calc(2 * var(--u)) calc(10 * var(--u)) rgba(0,0,0,0.3);
+}
+.slider.thin { height: calc(8 * var(--u)); border-radius: calc(4 * var(--u)); }
+.slider.thin::-webkit-slider-thumb {
+  width: calc(20 * var(--u));
+  height: calc(20 * var(--u));
+  border-width: 0;
+  box-shadow: 0 1px calc(4 * var(--u)) rgba(0,0,0,0.35);
+}
+
+/* Scrollable light list for rooms with many fixtures. Momentum scrolling,
+   scrollbar hidden — the list is sized so a partial row peeks, which is what
+   signals scrollability on a touch panel. */
+.scroll {
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  overscroll-behavior: contain;
+}
+.scroll::-webkit-scrollbar { display: none; }
+
+/* ---- Sheet (modal) ---- */
+#sheet {
+  position: absolute;
+  inset: 0;
+  z-index: 500;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--scrim);
+  opacity: 0;
+  transition: opacity 0.22s ease;
+}
+#sheet[hidden] { display: none; }
+#sheet.shown { opacity: 1; }
+#sheet-panel {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: calc(28 * var(--u));
+  box-shadow: var(--shadow-lift);
+  width: calc(900 * var(--u));
+  max-width: calc(100vw - 80 * var(--u));
+  max-height: calc(100vh - 60 * var(--u));
+  overflow-y: auto;
+  padding: calc(24 * var(--u)) calc(30 * var(--u));
+  display: flex;
+  flex-direction: column;
+  gap: calc(16 * var(--u));
+  transform: scale(0.96);
+  transition: transform 0.22s ease;
+}
+#sheet.shown #sheet-panel { transform: scale(1); }
+
+/* ---- Screensaver ----
+   Lives inside this shadow root, not on document.body. That is what makes it
+   safe: no other module owns it, there is nothing to traverse to show or hide
+   it, and dismissal is a single attribute write. */
+#saver {
+  position: absolute;
+  inset: 0;
+  z-index: 900;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  /* Opaque, never backdrop-filter: a blur layer creates a GPU compositing
+     surface that swallows touch events on this WebView (AGENTS.md §6.3). */
+  background: #050508;
+  opacity: 0;
+  transition: opacity 0.5s ease;
+  cursor: pointer;
+}
+#saver[hidden] { display: none; }
+#saver.shown { opacity: 1; }
+/* Children never take pointer events, so a tap anywhere lands on #saver. */
+#saver > * { pointer-events: none; }
+
+#saver-left {
+  position: absolute;
+  left: 0; width: 50%;
+  display: flex; flex-direction: column;
+  align-items: center; justify-content: center;
+  padding-right: calc(20 * var(--u));
+}
+#saver-time {
+  font-size: calc(140 * var(--u));
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: rgba(255,255,255,0.45);
+  margin-bottom: calc(12 * var(--u));
+}
+#saver-date {
+  font-size: calc(24 * var(--u));
+  font-weight: 800;
+  letter-spacing: 0.18em;
+  color: rgba(255,255,255,0.22);
+}
+#saver-right {
+  position: absolute;
+  right: 0; width: 50%;
+  display: flex; flex-direction: column;
+  align-items: flex-start; justify-content: center;
+  padding-left: calc(60 * var(--u));
+  gap: calc(32 * var(--u));
+}
+.saver-row { display: flex; align-items: center; gap: calc(16 * var(--u)); }
+.saver-lbl {
+  font-size: calc(12 * var(--u));
+  font-weight: 800;
+  letter-spacing: 0.15em;
+  margin-bottom: calc(2 * var(--u));
+}
+.saver-val {
+  font-size: calc(44 * var(--u));
+  font-weight: 800;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+`;
+
+/* ==========================================================================
+ * 5. Global CSS — written once, never re-derived
+ * ==========================================================================
+ * v6 pinned the layout with a recursive shadow-DOM walk re-run on a timer plus
+ * a MutationObserver on document.body. Neither is needed: HA's chrome is hidden
+ * by static selectors, and the card position:fixed's itself over the viewport.
+ */
+export function injectGlobalCSS() {
+  if (document.getElementById('room_panel_global_css')) return;
+  const style = document.createElement('style');
+  style.id = 'room_panel_global_css';
+  style.textContent = [
+    'html, body, home-assistant, ha-panel-lovelace, ha-lovelace, hui-root, hui-panel-view, hui-view {',
+    '  margin: 0 !important; padding: 0 !important;',
+    '  width: 100vw !important; height: 100vh !important;',
+    '  max-height: 100vh !important; overflow: hidden !important;',
+    '  box-sizing: border-box !important;',
+    '}',
+    'app-header, ha-menu-button, ha-icon-button[action-item], .header-right, hui-header-footer {',
+    '  display: none !important; height: 0 !important;',
+    '}',
+    'hui-panel-view, hui-view { padding: 0 !important; }',
+    'room-panel-card { display: block; }'
+  ].join('\n');
+  document.head.appendChild(style);
+}
+
+/** Guarded — older WebViews lack the CSSStyleSheet constructor. */
+export function tryConstructSheet(css) {
+  try {
+    const s = new CSSStyleSheet();
+    s.replaceSync(css);
+    return s;
+  } catch (e) {
+    return null;
+  }
+}
+
+/* ==========================================================================
+ * 6. Section base class
+ * ========================================================================== */
+
+export class Section {
+  constructor(panel, config) {
+    this.panel = panel;
+    this.config = config || {};
+    this.el = null;
+  }
+
+  /** Entity ids this section re-renders for. The panel diffs these by identity. */
+  watches() {
+    return [];
+  }
+
+  /** Create DOM once. Return the root element. */
+  build() {
+    return h('div');
+  }
+
+  /** Mutate existing DOM. Called only when a watched entity actually changed. */
+  update(_states) {}
+
+  /** Called when the day/night palette flips. Most sections need nothing. */
+  themeChanged(_isNight) {}
+
+  // -- conveniences ---------------------------------------------------------
+  call(domain, service, data) {
+    return this.panel.callService(domain, service, data);
+  }
+  get states() {
+    return this.panel.states;
+  }
+  openSheet(title, iconName, body) {
+    return this.panel.openSheet(title, iconName, body);
+  }
+  closeSheet() {
+    this.panel.closeSheet();
+  }
+}

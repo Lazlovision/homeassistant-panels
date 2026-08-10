@@ -26,7 +26,9 @@ async function run() {
   const chromePath = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
   const tmpDir = path.join(os.tmpdir(), 'chrome_test_snap_' + Date.now());
 
-  // TARGET: office-panel (rendering test replaces it in-place)
+  // TARGET dashboard path. Defaults to office-panel (v6); pass another as the
+  // first argument, e.g. `node take_test_snap.js office-v7`.
+  const dashPath = (process.argv[2] || 'office-panel').replace(/^\/+/, '');
   const chrome = spawn(chromePath, [
     '--headless=new',
     '--remote-debugging-port=9222',
@@ -35,7 +37,7 @@ async function run() {
     '--no-first-run',
     '--no-default-browser-check',
     '--user-data-dir=' + tmpDir,
-    `http://${haIp}:8123/office-panel`
+    `http://${haIp}:8123/${dashPath}`
   ]);
 
   // Chrome process cleanup on any exit
