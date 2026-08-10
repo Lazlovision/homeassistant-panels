@@ -32,20 +32,30 @@ This repository manages **Home Assistant Lovelace dashboards** deployed to **Cre
 **HA instance:** `http://10.10.10.100:8123`
 **HA version:** 2026.7.3
 
-### Two generations run side by side
+### Two generations exist — V7 is what the physical panel loads
 
-| | v6 | **V7** |
+> **`/office-panel` — the URL the physical Crestron panel is fixed on — was promoted to V7
+> on 2026-08-10.** The panel cannot be repointed at a different URL from here (no access to
+> the Crestron project itself), so "switching the panel" means overwriting what HA serves
+> at that URL, via `deploy_panel.py --promote`. See §3.1.
+
+| | v6 (fallback) | **V7 (live)** |
 |---|---|---|
-| URL | `/office-panel` | `/office-v7` |
+| URL | `/office-panel` *(overwritten, see below)* | `/office-panel` + `/office-v7` (dev) |
 | Lead file | `office_v6.yaml` (2,131 lines) | `rooms/<room>.yaml` (~150 lines) + `panel/*.js` |
 | Approach | button-card templates | custom card module `room-panel-card` |
-| Deploy | `scratch/push_clean_v6.py` | `scratch/deploy_panel.py <room>` |
+| Deploy | `scratch/push_clean_v6.py` | `scratch/deploy_panel.py <room> [--promote]` |
 | Docs | this file | **`PANEL_V7.md`** |
+
+**⚠️ `push_clean_v6.py` still writes to `/office-panel` unconditionally.** Running it now
+will silently revert the live panel to v6 — which is the intended rollback path if V7
+needs to come down, but don't run it out of habit while V7 is live. Confirm which
+generation you mean to touch before pushing anything.
 
 **If you are working on V7, read `PANEL_V7.md` — most of §6 below describes v6 problems
 that V7 solves structurally.** Read `AUDIT.md` for why V7 exists and what it measured.
 
-v6 remains deployed and working; it is the fallback. Do not remove it without being asked.
+v6's files remain intact and functional; nothing about the cutover deleted them.
 
 ---
 
@@ -105,13 +115,39 @@ F:/Homeassistant/
 
 ## 3. Deploy Workflow (MANDATORY)
 
-**NEVER write your own WebSocket push code.** Always use the existing script.
+**NEVER write your own WebSocket push code.** Always use the existing scripts.
 
-### Step 1: Edit `office_v6.yaml`
+### 3.1 V7 production promotion
+
+The physical Crestron panel's browser is fixed on `/office-panel` — that URL cannot be
+changed from this codebase, since it lives in the Crestron project/panel configuration,
+which this repo has no access to. "Making the panel show V7" therefore means making HA
+serve V7's config at that same URL, which is what `--promote` does:
+
+```powershell
+cd "F:/Homeassistant/homeassistant dashboards/scratch"
+python deploy_panel.py office --promote
+```
+
+This deploys to the room's own dev URL (`/office-v7`) as normal, then mirrors the
+identical config onto every url_path in `PRODUCTION_URL_PATHS` (currently
+`office-panel` and HA's default dashboard, `url_path: None` — the same two endpoints
+`push_clean_v6.py` has always written, per the note in §3.2 below). Both are pushed from
+one script run so they can't drift out of sync with each other.
+
+To add a promotion target for another room once its panel exists, add an entry to
+`PRODUCTION_URL_PATHS` at the top of `deploy_panel.py`.
+
+**Rollback:** re-run `python push_clean_v6.py`. v6's files were never touched by the
+promotion, so this immediately restores it to both endpoints.
+
+### 3.2 v6 workflow
+
+#### Step 1: Edit `office_v6.yaml`
 
 Make changes directly to the file. The push script handles encoding and view ID rotation.
 
-### Step 2: Push via `scratch/push_clean_v6.py`
+#### Step 2: Push via `scratch/push_clean_v6.py`
 
 ```powershell
 cd "F:/Homeassistant/homeassistant dashboards/scratch"
@@ -130,16 +166,18 @@ This script:
 
 **If the panel doesn't reload after push:** Power cycle the Crestron panel to clear WebView RAM cache. JavaScript timers and DOM elements persist in memory until the browser session ends.
 
-### Step 3: Verify with Screenshot
+#### Step 3: Verify with Screenshot
 
 ```powershell
 cd "F:/Homeassistant"
 node take_test_snap.js
 ```
 
-Screenshot saves to `F:/Homeassistant/test_dash_snap.png`.
+Screenshot saves to `F:/Homeassistant/test_dash_snap.png`. Since the 2026-08-10 promotion,
+`/office-panel` (the default target) renders **V7**, not v6 — pass the path explicitly to
+check a specific dashboard: `node take_test_snap.js office-v7`.
 
-### Step 4: Physical Panel Verification
+#### Step 4: Physical Panel Verification
 
 For layout/spacing/font/color verification, request a photo of the physical Crestron panel. Chrome screenshots do NOT match the panel pixel-for-pixel (different GPU rasterizer, font engine, WebView wrapper).
 

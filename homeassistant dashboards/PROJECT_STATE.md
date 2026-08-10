@@ -24,24 +24,33 @@ weather and air quality. Office is live; living room, bedroom and hallway are pl
 | Future panel | Crestron TSS-1070 (1920x1200) for the hallway — hardware not yet purchased |
 | Credentials | `F:/Homeassistant/secrets.json` |
 
-## Two generations
+## Two generations — V7 is live
 
-| | v6 (fallback) | **V7 (current)** |
+**2026-08-10: `/office-panel` promoted to V7.** The physical panel is fixed on that URL
+(no way to repoint it from this repo), so cutover means overwriting what HA serves there —
+done via `deploy_panel.py office --promote`, which pushes the same config to `/office-v7`
+(dev), `/office-panel`, and HA's default dashboard endpoint in one run.
+
+| | v6 (fallback) | **V7 (live)** |
 |---|---|---|
-| URL | `/office-panel` | `/office-v7` |
+| URL | `/office-panel` *(overwritten — see rollback)* | `/office-panel` + `/office-v7` (dev) |
 | Source | `office_v6.yaml` | `rooms/*.yaml` + `panel/*.js` |
-| Deploy | `scratch/push_clean_v6.py` | `scratch/deploy_panel.py <room>` |
+| Deploy | `scratch/push_clean_v6.py` | `scratch/deploy_panel.py <room> [--promote]` |
 | Docs | `AGENTS.md` | `PANEL_V7.md` |
 
 V7 measured 69% less idle CPU, 97% fewer layouts and 89% fewer DOM nodes than v6
-(`AUDIT.md` §D). **Neither has been verified on the physical panel yet** — that is the
-next step before considering a cutover.
+(`AUDIT.md` §D). **Not yet verified on the physical panel** — confirm on hardware next
+(spacing, fonts, colour, and a full touch pass per `AGENTS.md` §3, Step 4).
+
+**Rollback:** `python scratch/push_clean_v6.py` — v6's files were untouched by the
+promotion, so this immediately restores both endpoints. **Don't run it by habit** while V7
+is live; it will silently revert the panel.
 
 ### Rooms
 
 | Room | Config | Status |
 |---|---|---|
-| Office | `rooms/office.yaml` | Deployed to `/office-v7`, verified in Chrome only |
+| Office | `rooms/office.yaml` | **Live at `/office-panel`** (promoted) + `/office-v7` (dev). Verified in Chrome only, not on hardware |
 | Living room | `rooms/livingroom.yaml` | Written, not deployed. Scrolling light list (6 fixtures) |
 | Bedroom | `rooms/bedroom.yaml` | Written, not deployed. No air section; includes master bathroom light |
 | Hallway | `rooms/hallway.yaml` | Written, not deployed. Whole-home climate + vacuum. No hardware yet |
@@ -172,6 +181,7 @@ See `status_summary.md` for the troubleshooting history.
 | **V7 built** | `room-panel-card` module + 4 room configs, deployed to `/office-v7` |
 | V7 measured | −69% idle CPU, −97% layouts, −89% DOM nodes, 2.7 ms screensaver wake |
 | Docs corrected | ES5 folklore, stale `sp_val_disp` claim, HA version, Plex token claim |
+| **V7 promoted to `/office-panel`** | `deploy_panel.py --promote` added; physical panel now loads V7. Rollback: `push_clean_v6.py` |
 
 ---
 

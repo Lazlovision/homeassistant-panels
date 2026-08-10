@@ -5,6 +5,7 @@ deploy_panel.py — deploy a V7 room panel.
     python deploy_panel.py livingroom bedroom
     python deploy_panel.py --all
     python deploy_panel.py office --js-only     # push JS, leave the config alone
+    python deploy_panel.py office --promote     # also make this the panel's live URL
 
 Does four things push_clean_v6.py cannot, which is why this exists alongside it
 rather than replacing it (see AUDIT.md "Deploy" and AGENTS.md §8):
@@ -40,6 +41,21 @@ SECRETS = r'f:\Homeassistant\secrets.json'
 HA_CONFIG = os.environ.get('HA_CONFIG_DIR', r'\\obelisk\docker\homeassistant')
 
 RESOURCE_URL = '/local/panel/panel-core.js'
+
+# A room's own rooms/<room>.yaml `path:` is a stable dev/staging URL (e.g.
+# office -> /office-v7) that a future config edit can be checked on before
+# going live. --promote additionally mirrors the identical, already-deployed
+# config onto the URL(s) the physical panel actually loads — None means HA's
+# default dashboard (url_path: null), the second endpoint push_clean_v6.py
+# has always written alongside the named one; see AGENTS.md §3.
+#
+# CAUTION: once a room is promoted, running push_clean_v6.py again will
+# silently overwrite 'office-panel' back to v6 — that script still targets
+# both endpoints unconditionally. That is the intended rollback path, but
+# don't run it by habit while V7 is live.
+PRODUCTION_URL_PATHS = {
+    'office': ['office-panel', None],
+}
 
 
 def load_secrets():
@@ -183,15 +199,16 @@ async def ensure_dashboard(ha, url_path, title):
 
 
 async def save_config(ha, url_path, config):
+    label = 'default dashboard (url_path: None)' if url_path is None else f'/{url_path}'
     res = await ha.send({
         'type': 'lovelace/config/save',
         'url_path': url_path,
         'config': config,
     })
     if not res.get('success'):
-        print(f'ERROR: save to /{url_path} failed: {res.get("error")}')
+        print(f'ERROR: save to {label} failed: {res.get("error")}')
         sys.exit(1)
-    print(f'Saved config -> /{url_path}')
+    print(f'Saved config -> {label}')
 
     await ha.send({
         'type': 'fire_event',
@@ -200,7 +217,19 @@ async def save_config(ha, url_path, config):
     })
 
 
-async def main(rooms, js_only):
+async def promote(ha, room, config, title):
+    """Mirror an already-deployed room's config onto its production URL(s)."""
+    targets = PRODUCTION_URL_PATHS.get(room)
+    if not targets:
+        print(f'--promote: no production url_path configured for room "{room}"; skipping')
+        return
+    for url_path in targets:
+        if url_path is not None:
+            await ensure_dashboard(ha, url_path, title)
+        await save_config(ha, url_path, config)
+
+
+async def main(rooms, js_only, do_promote):
     copy_panel_js()
     # Version the resource by newest module mtime, so an unchanged deploy is a
     # no-op and any edit forces the WebView to refetch.
@@ -236,6 +265,8 @@ async def main(rooms, js_only):
                     url_path, title, config = load_room(room)
                     await ensure_dashboard(ha, url_path, title)
                     await save_config(ha, url_path, config)
+                    if do_promote:
+                        await promote(ha, room, config, title)
 
     except (ConnectionRefusedError, OSError) as e:
         print(f'ERROR: cannot reach Home Assistant at {ha_ip}:8123 — {e}')
@@ -250,6 +281,9 @@ if __name__ == '__main__':
     ap.add_argument('rooms', nargs='*', help='room name(s) matching rooms/<name>.yaml')
     ap.add_argument('--all', action='store_true', help='deploy every room in rooms/')
     ap.add_argument('--js-only', action='store_true', help='push modules only, leave configs untouched')
+    ap.add_argument('--promote', action='store_true',
+                     help='also mirror the deployed config onto the room\'s production url_path(s) '
+                          '(see PRODUCTION_URL_PATHS) — this is what the physical panel loads')
     args = ap.parse_args()
 
     selected = args.rooms
@@ -258,4 +292,4 @@ if __name__ == '__main__':
     if not selected and not args.js_only:
         ap.error('name at least one room, or pass --all / --js-only')
 
-    asyncio.run(main(selected, args.js_only))
+    asyncio.run(main(selected, args.js_only, args.promote))
