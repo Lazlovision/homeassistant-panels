@@ -181,19 +181,41 @@ export function tappable(el, handler, opts) {
   const guardMs = o.guard === undefined ? 350 : o.guard;
   let last = 0;
   let armed = false;
+  let longTimer = null;
+  let longFired = false;
+
+  const cancelLong = () => {
+    if (longTimer) clearTimeout(longTimer);
+    longTimer = null;
+  };
 
   const down = () => {
     armed = true;
+    longFired = false;
     el.style.transform = 'scale(' + scale + ')';
     el.style.opacity = '0.6';
+    if (o.onLongPress) {
+      cancelLong();
+      longTimer = setTimeout(() => {
+        longFired = true;
+        armed = false;
+        el.style.transform = '';
+        el.style.opacity = '';
+        o.onLongPress();
+      }, o.longPress || 1000);
+    }
   };
   const clear = () => {
     armed = false;
+    cancelLong();
     el.style.transform = '';
     el.style.opacity = '';
   };
   const fire = (ev) => {
     if (ev) ev.stopPropagation();
+    cancelLong();
+    // The long-press already ran; don't also fire the tap handler on release.
+    if (longFired) { longFired = false; return; }
     if (!armed) return;
     clear();
     const now = Date.now();
@@ -507,86 +529,95 @@ export const CSS = `
 #saver > * { pointer-events: none; }
 
 /* Drift layer: transform-only, long ease so the movement is imperceptible. */
+/* Drift layer: transform-only, long ease so the movement is imperceptible.
+   Also the centring container — a single centred stack reads far better at
+   distance than the old left/right split, which wasted the top and bottom
+   thirds and capped how large the readouts could be. */
 #saver-inner {
   position: absolute;
   inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: calc(6 * var(--u));
   transition: transform 12s ease-in-out;
   will-change: transform;
 }
 
-#saver-left {
-  position: absolute;
-  left: 0; width: 50%;
-  top: 50%;
-  transform: translateY(-50%);
-  display: flex; flex-direction: column;
-  align-items: center; justify-content: center;
-  padding-right: calc(20 * var(--u));
-}
-#saver-room {
-  font-size: calc(17 * var(--u));
-  font-weight: 800;
-  letter-spacing: 0.3em;
-  text-transform: uppercase;
-  color: rgba(255,255,255,0.14);
-  margin-top: calc(18 * var(--u));
-}
-.saver-sub {
-  font-size: calc(19 * var(--u));
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  margin-top: calc(3 * var(--u));
-}
 #saver-time {
   display: flex;
   align-items: baseline;
-  gap: calc(14 * var(--u));
-  color: rgba(255,255,255,0.45);
-  margin-bottom: calc(12 * var(--u));
+  gap: calc(18 * var(--u));
+  color: rgba(255,255,255,0.52);
   white-space: nowrap;
 }
 #saver-clock {
-  font-size: calc(140 * var(--u));
+  font-size: calc(240 * var(--u));
   font-weight: 800;
-  letter-spacing: -0.03em;
+  letter-spacing: -0.04em;
   line-height: 1;
   font-variant-numeric: tabular-nums;
 }
 #saver-ampm {
-  font-size: calc(42 * var(--u));
+  font-size: calc(60 * var(--u));
   font-weight: 800;
   letter-spacing: 0.06em;
   line-height: 1;
-  opacity: 0.65;
+  opacity: 0.6;
 }
 #saver-date {
-  font-size: calc(24 * var(--u));
+  font-size: calc(30 * var(--u));
   font-weight: 800;
-  letter-spacing: 0.18em;
-  color: rgba(255,255,255,0.22);
+  letter-spacing: 0.22em;
+  color: rgba(255,255,255,0.28);
+  margin-top: calc(4 * var(--u));
 }
-#saver-right {
-  position: absolute;
-  right: 0; width: 50%;
-  top: 50%;
-  transform: translateY(-50%);
-  display: flex; flex-direction: column;
-  align-items: flex-start; justify-content: center;
-  padding-left: calc(60 * var(--u));
-  gap: calc(32 * var(--u));
+
+#saver-stats {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: calc(44 * var(--u));
+  margin-top: calc(52 * var(--u));
 }
-.saver-row { display: flex; align-items: center; gap: calc(16 * var(--u)); }
-.saver-lbl {
-  font-size: calc(12 * var(--u));
-  font-weight: 800;
-  letter-spacing: 0.15em;
-  margin-bottom: calc(2 * var(--u));
+.saver-div {
+  width: 1px;
+  align-self: stretch;
+  background: rgba(255,255,255,0.10);
+}
+.saver-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: calc(10 * var(--u));
+  min-width: calc(210 * var(--u));
 }
 .saver-val {
-  font-size: calc(44 * var(--u));
+  font-size: calc(76 * var(--u));
   font-weight: 800;
   line-height: 1;
   font-variant-numeric: tabular-nums;
+}
+.saver-lblrow {
+  display: flex;
+  align-items: center;
+  gap: calc(8 * var(--u));
+}
+.saver-lbl {
+  font-size: calc(20 * var(--u));
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  white-space: nowrap;
+}
+
+#saver-room {
+  font-size: calc(20 * var(--u));
+  font-weight: 800;
+  letter-spacing: 0.34em;
+  text-transform: uppercase;
+  color: rgba(255,255,255,0.13);
+  margin-top: calc(46 * var(--u));
 }
 `;
 

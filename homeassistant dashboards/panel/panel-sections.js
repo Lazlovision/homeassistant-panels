@@ -87,11 +87,17 @@ class HeaderSection extends Section {
     const wrap = h('div', { style: { display: 'flex', 'align-items': 'center', gap: U(8) } },
       this.config.clock === false ? [name] : [name, dot, clock]);
 
-    // A tap on the room name soft-refreshes the view (SPA navigation, not a
-    // hard reload) — retained from v6 as a recovery affordance.
+    // Tap = soft SPA refresh (retained from v6 as a recovery affordance).
+    // Long-press = HARD reload, which is the only thing that makes an
+    // already-open panel refetch the JS module.
+    //
+    // This matters: the Crestron WebView caches modules by URL, so bumping the
+    // ?v= cache-bust at deploy only takes effect on the next page load. A panel
+    // left running keeps executing the previous build indefinitely, which looks
+    // like "the fix didn't work" rather than "this panel is stale".
     tappable(wrap, () => {
       window.dispatchEvent(new CustomEvent('location-changed'));
-    }, { scale: 0.96 });
+    }, { scale: 0.96, longPress: 1200, onLongPress: () => window.location.reload() });
 
     this._r = { clock: clock };
     if (this.config.clock !== false) this._startClock();
@@ -826,13 +832,13 @@ class ClimateSection extends Section {
     // ---- row 2: hero current temperature ---------------------------------
     const heroVal = h('span', {
       style: {
-        'font-size': U(104), 'font-weight': '700', 'line-height': '1',
+        'font-size': U(132), 'font-weight': '700', 'line-height': '1',
         'letter-spacing': '-0.04em', color: 'var(--text)',
         'font-variant-numeric': 'tabular-nums'
       }
     });
     const heroUnit = h('span', {
-      style: { 'font-size': U(32), 'font-weight': '600', color: 'var(--text-2)', 'margin-top': U(10) }
+      style: { 'font-size': U(38), 'font-weight': '600', color: 'var(--text-2)', 'margin-top': U(14) }
     }, [document.createTextNode('°C')]);
     // Inner row aligns the °C superscript to the top of the digits; the outer
     // box then centres that row in whatever vertical slack the card has, so
@@ -840,10 +846,15 @@ class ClimateSection extends Section {
     const heroRow = h('div', {
       style: { display: 'flex', 'align-items': 'flex-start', 'justify-content': 'center', gap: U(4) }
     }, [heroVal, heroUnit]);
+    // Ambient wash behind the hero, tinted by the active mode. It gives the
+    // card a focal point and makes the mode readable from across the room
+    // before you've read any text — cool reads blue, heat reads red. Repainting
+    // it is one background-image write when the mode changes; it never animates.
     const hero = h('div', {
       style: {
         display: 'flex', 'align-items': 'center', 'justify-content': 'center',
-        flex: '1 1 auto', 'min-height': '0'
+        flex: '1 1 auto', 'min-height': '0', 'border-radius': U(20),
+        transition: 'background-image 0.5s ease'
       }
     }, [heroRow]);
     // Tapping the big number opens the detail sheet — a large, obvious target.
@@ -854,11 +865,11 @@ class ClimateSection extends Section {
     // were about 10mm, which is the floor for a fingertip, not a comfortable
     // target on a wall panel you reach for without looking.
     const mkStep = (dir, iconName) => {
-      const ic = icon(iconName, U(52), 'var(--text)');
+      const ic = icon(iconName, U(58), 'var(--text)');
       const btn = h('div', {
         style: {
-          flex: '0 0 ' + U(168), height: U(146),
-          'border-radius': U(22),
+          flex: '0 0 ' + U(176), height: U(168),
+          'border-radius': U(24),
           background: 'var(--card-2)', border: '1.5px solid var(--border-2)',
           display: 'flex', 'align-items': 'center', 'justify-content': 'center'
         }
@@ -874,19 +885,20 @@ class ClimateSection extends Section {
 
     const setVal = h('div', {
       style: {
-        'font-size': U(54), 'font-weight': '800', color: 'var(--text)',
+        'font-size': U(60), 'font-weight': '800', color: 'var(--text)',
         'font-variant-numeric': 'tabular-nums', 'line-height': '1'
       }
     });
     const setLbl = h('div', {
-      class: 'label', style: { 'font-size': U(13), 'margin-top': U(8) }
+      class: 'label', style: { 'font-size': U(14), 'margin-top': U(10) }
     });
     const setBlock = h('div', {
       style: {
-        flex: '1 1 auto', height: U(146), 'border-radius': U(22),
+        flex: '1 1 auto', height: U(168), 'border-radius': U(24),
         display: 'flex', 'flex-direction': 'column',
         'align-items': 'center', 'justify-content': 'center',
-        background: 'var(--card-2)', border: '1.5px solid var(--border)'
+        background: 'var(--card-2)', border: '1.5px solid var(--border)',
+        transition: 'border-color 0.4s ease'
       }
     }, [setVal, setLbl]);
 
@@ -990,7 +1002,7 @@ class ClimateSection extends Section {
 
     this._r = {
       badge: badge, badgeIcon: badgeIcon, badgeText: badgeText,
-      heroVal: heroVal, heroUnit: heroUnit,
+      hero: hero, heroVal: heroVal, heroUnit: heroUnit,
       setVal: setVal, setLbl: setLbl, setBlock: setBlock,
       minus: minus, plus: plus,
       slider: slider, roomPip: roomPip, rangeRow: rangeRow,
@@ -1026,9 +1038,17 @@ class ClimateSection extends Section {
     const mode = ent ? ent.state : 'off';
     const modeDef = HVAC_MODES.filter((m) => m.id === mode)[0] || HVAC_MODES[5];
 
-    // hero
+    // hero + ambient mode wash
     const cur = attrOf(st, c.entity, 'current_temperature', null);
     setText(this._r.heroVal, cur === null ? '--' : (Math.round(cur * 10) / 10).toFixed(1));
+    setStyle(
+      this._r.hero,
+      'background-image',
+      mode === 'off'
+        ? 'none'
+        : 'radial-gradient(ellipse 70% 80% at 50% 55%, ' + modeDef.color + '1F 0%, transparent 70%)'
+    );
+    setStyle(this._r.setBlock, 'border-color', mode === 'off' ? 'var(--border)' : modeDef.color + '4D');
 
     // action badge
     const action = attrOf(st, c.entity, 'hvac_action', 'idle');

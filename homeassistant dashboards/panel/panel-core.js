@@ -364,6 +364,24 @@ class RoomPanelCard extends HTMLElement {
     panel.appendChild(head);
     if (body) panel.appendChild(body);
 
+    // Build marker. With four aggressively-caching panels, "is this one running
+    // the current code?" needs to be answerable without a laptop: open any
+    // sheet and read it. Long-press the room name to force a hard reload.
+    panel.appendChild(
+      h('div', {
+        style: {
+          'font-size': 'calc(12 * var(--u))',
+          'font-weight': '700',
+          'letter-spacing': '0.08em',
+          color: 'var(--text-3)',
+          'text-align': 'right',
+          opacity: '0.5',
+          'margin-top': 'calc(4 * var(--u))'
+        },
+        text: 'room-panel-card v' + VERSION + ' · build ' + buildTag()
+      })
+    );
+
     this._sheet.hidden = false;
     // Next frame, so the opacity transition has a starting value to animate from.
     requestAnimationFrame(() => this._sheet.classList.add('shown'));
@@ -387,6 +405,20 @@ class RoomPanelCard extends HTMLElement {
   /** Re-read live state into an open sheet after a service call. */
   refreshSheet(rebuild) {
     if (this.sheetOpen && typeof rebuild === 'function') rebuild();
+  }
+}
+
+/**
+ * The `?v=` cache-bust this module was actually fetched with — i.e. which build
+ * this panel is really running, as opposed to which build is on the server.
+ * Falls back to '?' on browsers without import.meta.url.
+ */
+function buildTag() {
+  try {
+    const m = String(import.meta.url).match(/[?&]v=(\d+)/);
+    return m ? m[1] : 'dev';
+  } catch (e) {
+    return '?';
   }
 }
 
@@ -421,50 +453,51 @@ class Screensaver {
   }
 
   build() {
-    const white = { bright: 'rgba(255,255,255,0.45)', dim: 'rgba(255,255,255,0.22)' };
-    const cyan = { bright: 'rgba(100,211,255,0.35)', dim: 'rgba(100,211,255,0.20)' };
-
-    // `sub` adds a third line under the value — used for the weather condition,
-    // which previously got jammed onto the end of the temperature.
-    const mk = (labelText, iconName, accent, withSub) => {
-      const lbl = h('div', { class: 'saver-lbl', text: labelText, style: { color: accent.dim } });
-      const val = h('div', { class: 'saver-val', style: { color: accent.bright } });
-      const stack = [lbl, val];
-      let sub = null;
-      if (withSub) {
-        sub = h('div', { class: 'saver-sub', style: { color: accent.dim } });
-        stack.push(sub);
-      }
-      const ic = icon(iconName, 'calc(42 * var(--u))', accent.bright);
-      const row = h('div', { class: 'saver-row' }, [
-        ic,
-        h('div', { style: { display: 'flex', 'flex-direction': 'column' } }, stack)
-      ]);
-      return { row: row, lbl: lbl, val: val, sub: sub, ic: ic };
-    };
-
-    // Clock and meridiem are separate elements: "10:52 AM" all at 140u overflows
-    // the half-width column and clips at the screen edge. Demoting AM/PM also
-    // reads better — the hour is what you glance at.
+    // Centred stack rather than a left/right split.
+    //
+    // The split wasted the top and bottom thirds of the canvas and forced the
+    // readouts into a narrow column, which capped how large they could be. This
+    // is a screen read from across a room, so everything here is sized for
+    // ~3m legibility first: the clock is 240u (was 140u) and the readouts are
+    // 76u (was 44u) with 20u labels (was 12u).
     const clockVal = h('span', { id: 'saver-clock' });
     const clockAm = h('span', { id: 'saver-ampm' });
     const time = h('div', { id: 'saver-time' }, [clockVal, clockAm]);
     const date = h('div', { id: 'saver-date' });
-    const leftKids = [time, date];
+
+    const mk = (labelText, iconName, tone) => {
+      const val = h('div', { class: 'saver-val', style: { color: tone.bright } });
+      const lbl = h('div', { class: 'saver-lbl', text: labelText, style: { color: tone.dim } });
+      const ic = iconName ? icon(iconName, 'calc(30 * var(--u))', tone.dim) : null;
+      const labelRow = h('div', { class: 'saver-lblrow' }, [ic, lbl]);
+      const cell = h('div', { class: 'saver-cell' }, [val, labelRow]);
+      return { cell: cell, val: val, lbl: lbl, ic: ic };
+    };
+
+    const white = { bright: 'rgba(255,255,255,0.52)', dim: 'rgba(255,255,255,0.26)' };
+    const cyan = { bright: 'rgba(100,211,255,0.42)', dim: 'rgba(100,211,255,0.24)' };
+
+    const cur = mk('ROOM', 'mdi:thermometer', white);
+    const tgt = mk('TARGET', 'mdi:target', cyan);
+    const out = mk('OUTSIDE', 'mdi:weather-partly-cloudy', white);
+
+    const stats = h('div', { id: 'saver-stats' }, [
+      cur.cell,
+      h('div', { class: 'saver-div' }),
+      tgt.cell,
+      h('div', { class: 'saver-div' }),
+      out.cell
+    ]);
+
+    const stack = [time, date, stats];
     // Which panel am I looking at? Useful once there are four of them.
     if (this.cfg.name) {
-      leftKids.push(h('div', { id: 'saver-room', text: this.cfg.name }));
+      stack.push(h('div', { id: 'saver-room', text: this.cfg.name }));
     }
-    const left = h('div', { id: 'saver-left' }, leftKids);
-
-    const cur = mk('CURRENT', 'mdi:thermometer', white);
-    const tgt = mk('TARGET', 'mdi:target', cyan);
-    const out = mk('OUTDOOR', 'mdi:weather-partly-cloudy', white, true);
-    const right = h('div', { id: 'saver-right' }, [cur.row, tgt.row, out.row]);
 
     // Wrapper exists purely so the anti-burn-in drift has a single node to
     // transform. Transform only — no layout, no paint of the text itself.
-    const inner = h('div', { id: 'saver-inner' }, [left, right]);
+    const inner = h('div', { id: 'saver-inner' }, stack);
 
     this._els = {
       clock: clockVal, ampm: clockAm, date: date,
@@ -579,17 +612,19 @@ class Screensaver {
     const climate = this.cfg.climate;
     const cur = attrOf(states, climate, 'current_temperature', null);
     const tgt = attrOf(states, climate, 'temperature', null);
-    setText(e.cur.val, cur === null ? '--°' : Number(cur).toFixed(1) + '°C');
-    setText(e.tgt.val, tgt === null ? '--°' : Number(tgt).toFixed(1) + '°C');
+    setText(e.cur.val, cur === null ? '--°' : Number(cur).toFixed(1) + '°');
+    setText(e.tgt.val, tgt === null ? '--°' : Number(tgt).toFixed(1) + '°');
 
     const wId = this.cfg.weather;
     const wState = stateOf(states, wId, null);
     const wTemp = attrOf(states, wId, 'temperature', null);
-    setText(e.out.val, wTemp === null ? '--°' : Math.round(wTemp) + '°C');
-    // Condition gets its own line. Previously it was concatenated onto the
-    // temperature and upper-cased, which rendered "19°C PARTLYCLOUDY".
-    setText(e.out.sub, weatherLabel(wState));
-    if (wState) e.out.ic.setAttribute('icon', weatherIcon(wState));
+    setText(e.out.val, wTemp === null ? '--°' : Math.round(wTemp) + '°');
+    // Condition sits in the label row beside its icon. It used to be
+    // concatenated onto the temperature and upper-cased, rendering the
+    // undelimited slugs as "19°C PARTLYCLOUDY".
+    const cond = weatherLabel(wState);
+    setText(e.out.lbl, cond ? 'OUTSIDE · ' + cond.toUpperCase() : 'OUTSIDE');
+    if (wState && e.out.ic) e.out.ic.setAttribute('icon', weatherIcon(wState));
 
     this._drift();
   }
