@@ -25,6 +25,7 @@ views:
 
     screensaver:
       idle: 180
+      name: Bedroom
       climate: climate.air_conditioner_bedroom_climate
       weather: weather.forecast_home
 
@@ -105,10 +106,12 @@ views:
         name: Bedroom AC
         grow: 1
         entity: climate.air_conditioner_bedroom_climate
-        outside: sensor.air_conditioner_bedroom_outside_air_temp
-        power: sensor.air_conditioner_living_room_input_power   # whole-system draw, see AUDIT.md §A1b
+        # Outdoor temp lives in the header weather pill only — see office.yaml.
         vane: select.air_conditioner_bedroom_vertical_vane
         night_mode: switch.air_conditioner_bedroom_night_mode
+        # Sheet-only.
+        power: sensor.air_conditioner_living_room_input_power   # whole-system draw, AUDIT.md §A1b
+        isee: binary_sensor.air_conditioner_bedroom_i_see_sensor
         min: 16
         max: 30
         step: 0.5

@@ -734,12 +734,33 @@ class LightsSection extends Section {
 }
 
 /* ==========================================================================
- * climate — dial, setpoint, and chips that open a control sheet
+ * climate
  * ==========================================================================
- * v6 spent the entire right column on a 10-button wall (6 modes + 4 fan
- * speeds), permanently visible. Here the dial and setpoint keep the space and
- * mode/fan/vane collapse into chips that open a sheet — the Crestron Home
- * pattern of surfacing state and deferring selection.
+ * Design notes, because this replaced two earlier attempts:
+ *
+ * v6 spent the whole right column on a permanently-visible 10-button wall
+ * (6 modes + 4 fan speeds). The first V7 pass replaced it with an SVG arc dial
+ * — which looked the part but could not be touched, so it spent ~236x236px
+ * saying one number the hero text already said, and left dead space below.
+ *
+ * This version gives the space to the only two things you actually do at a
+ * wall panel: read the room temperature, and change the target.
+ *
+ *   ROOM TEMPERATURE            [COOLING]   <- label + live action badge
+ *          23.4°                            <- hero, glanceable at ~3m
+ *   [   -   ] [ TARGET 23.0° ] [   +   ]    <- 168x146px targets (~20x17mm)
+ *   16° |------------o---------| 30°        <- drag/tap to set; also shows
+ *                                              where the room sits vs target
+ *   [COOL]    [FAN AUTO]    [VANE]          <- chips open the detail sheet
+ *
+ * The range track does the arc's old job — placing the target within the
+ * range — but is draggable, so the pixels earn their keep. A horizontal track
+ * is also far easier to hit accurately than an arc.
+ *
+ * Deliberately NOT on this card (all moved into the sheet or removed):
+ *   - outdoor temp: already in the header weather pill, was duplicated here
+ *   - system power: not a glanceable value; lives in the sheet
+ *   - i-see: was mislabelled as occupancy. See _openSheet().
  */
 const HVAC_MODES = [
   { id: 'cool', name: 'COOL', icon: 'mdi:snowflake', color: ACCENT.cool },
@@ -756,10 +777,26 @@ const FAN_SPEEDS = [
   { id: 'high', name: 'HIGH' }
 ];
 
+/** Modes where a single target temperature is not meaningful. */
+const NO_SETPOINT = ['auto', 'fan_only', 'off'];
+
+/**
+ * Vane positions come through as arrow glyphs (↑↑, ↑, —, ↓, ↓↓) plus AUTO and
+ * SWING. The glyphs are clearer than any wording, so keep them; just guard the
+ * empty case and normalise the word options.
+ */
+function vaneLabel(v) {
+  if (v === null || v === undefined || v === '') return '--';
+  const s = String(v);
+  return /^[a-z]+$/i.test(s) ? s.toUpperCase() : s;
+}
+
 class ClimateSection extends Section {
   watches() {
     const c = this.config;
-    return [c.entity, c.outside, c.power, c.vane, c.isee, c.night_mode].filter(Boolean);
+    // power / isee / night_mode are sheet-only: the sheet reads live state when
+    // it opens, so they do not need to trigger a re-render of this card.
+    return [c.entity, c.vane].filter(Boolean);
   }
 
   build() {
@@ -770,125 +807,163 @@ class ClimateSection extends Section {
     this._pending = null;
     this._hold = 0;
 
-    // --- dial -------------------------------------------------------------
-    const NS = 'http://www.w3.org/2000/svg';
-    const svg = document.createElementNS(NS, 'svg');
-    svg.setAttribute('viewBox', '0 0 160 160');
-    svg.setAttribute('style', 'width:100%;height:100%;transform:rotate(-135deg);');
-
-    const track = document.createElementNS(NS, 'circle');
-    const arc = document.createElementNS(NS, 'circle');
-    [track, arc].forEach((el) => {
-      el.setAttribute('cx', '80');
-      el.setAttribute('cy', '80');
-      el.setAttribute('r', '68');
-      el.setAttribute('fill', 'none');
-      el.setAttribute('stroke-width', '12');
-      el.setAttribute('stroke-linecap', 'round');
-    });
-    track.setAttribute('stroke-dasharray', '310 117');
-    arc.setAttribute('stroke-dasharray', '0 427');
-    arc.setAttribute('style', 'transition: stroke-dasharray 0.5s ease, stroke 0.35s ease;');
-
-    const pip = document.createElementNS(NS, 'circle');
-    pip.setAttribute('r', '7');
-    pip.setAttribute('fill', '#FFFFFF');
-    pip.setAttribute('stroke-width', '3');
-    pip.setAttribute('style', 'transition: all 0.5s ease;');
-
-    svg.appendChild(track);
-    svg.appendChild(arc);
-    svg.appendChild(pip);
-
-    const curTemp = h('span', {
-      style: {
-        'font-size': U(74), 'font-weight': '700', 'line-height': '1',
-        'letter-spacing': '-0.03em', color: 'var(--text)'
-      }
-    });
-    const curUnit = h('span', {
-      style: { 'font-size': U(24), 'font-weight': '600', color: 'var(--text)', 'margin-top': U(4) }
-    }, [document.createTextNode('°C')]);
-
-    const badgeIcon = icon('mdi:snowflake', U(15), ACCENT.cool);
+    // ---- row 1: label + live action badge --------------------------------
+    const badgeIcon = icon('mdi:snowflake', U(16), ACCENT.cool);
     const badgeText = h('span', {
-      style: {
-        'font-size': U(15), 'font-weight': '800', 'letter-spacing': '0.05em', 'line-height': '1'
-      }
+      style: { 'font-size': U(15), 'font-weight': '800', 'letter-spacing': '0.05em', 'line-height': '1' }
     });
     const badge = h('div', {
       style: {
-        'margin-top': U(4), padding: U(4) + ' ' + U(12), 'border-radius': U(16),
-        display: 'inline-flex', 'align-items': 'center', 'justify-content': 'center', gap: U(5)
+        padding: U(6) + ' ' + U(14), 'border-radius': U(16),
+        display: 'inline-flex', 'align-items': 'center', gap: U(6)
       }
     }, [badgeIcon, badgeText]);
 
-    const dialCentre = h('div', {
-      style: {
-        position: 'absolute', display: 'flex', 'flex-direction': 'column',
-        'align-items': 'center', 'justify-content': 'center', padding: U(10), 'border-radius': '50%'
-      }
-    }, [
-      h('div', { style: { display: 'flex', 'align-items': 'flex-start', 'margin-left': U(6) } }, [curTemp, curUnit]),
-      badge
-    ]);
-    tappable(dialCentre, () => this._openSheet(), { scale: 0.97 });
+    const topRow = h('div', {
+      style: { display: 'flex', 'align-items': 'center', 'justify-content': 'space-between' }
+    }, [h('div', { class: 'label', text: 'Room temperature' }), badge]);
 
-    // Sized to claim the vertical room the removed 10-button mode wall gave
-    // back, which also buys legibility at ~3 m.
-    const dial = h('div', {
+    // ---- row 2: hero current temperature ---------------------------------
+    const heroVal = h('span', {
       style: {
-        position: 'relative', width: U(236), height: U(236),
-        display: 'flex', 'align-items': 'center', 'justify-content': 'center', 'flex-shrink': '0'
-      }
-    }, [svg, dialCentre]);
-
-    // --- setpoint row -----------------------------------------------------
-    const mkStep = (dir, iconName) => {
-      const btn = h('button', {
-        class: 'btn',
-        style: {
-          width: U(84), height: U(84), 'border-radius': '50%',
-          background: 'var(--card-2)', border: '1.5px solid var(--border-2)', 'flex-shrink': '0'
-        }
-      }, [icon(iconName, U(40), 'var(--text)')]);
-      // Reads the live target on every tap rather than a value baked in at
-      // render time, so rapid presses accumulate instead of collapsing.
-      tappable(btn, () => this._step_(dir), { scale: 0.92, guard: 120 });
-      return btn;
-    };
-
-    const setVal = h('div', {
-      style: {
-        'font-size': U(46), 'font-weight': '800', color: 'var(--text)',
-        'font-variant-numeric': 'tabular-nums', 'line-height': '1'
+        'font-size': U(104), 'font-weight': '700', 'line-height': '1',
+        'letter-spacing': '-0.04em', color: 'var(--text)',
+        'font-variant-numeric': 'tabular-nums'
       }
     });
-    const setLbl = h('div', { class: 'label', style: { 'font-size': U(14), 'margin-top': U(6) } });
+    const heroUnit = h('span', {
+      style: { 'font-size': U(32), 'font-weight': '600', color: 'var(--text-2)', 'margin-top': U(10) }
+    }, [document.createTextNode('°C')]);
+    // Inner row aligns the °C superscript to the top of the digits; the outer
+    // box then centres that row in whatever vertical slack the card has, so
+    // spare space is shared above and below rather than all landing underneath.
+    const heroRow = h('div', {
+      style: { display: 'flex', 'align-items': 'flex-start', 'justify-content': 'center', gap: U(4) }
+    }, [heroVal, heroUnit]);
+    const hero = h('div', {
+      style: {
+        display: 'flex', 'align-items': 'center', 'justify-content': 'center',
+        flex: '1 1 auto', 'min-height': '0'
+      }
+    }, [heroRow]);
+    // Tapping the big number opens the detail sheet — a large, obvious target.
+    tappable(hero, () => this._openSheet(), { scale: 0.97 });
+
+    // ---- row 3: -  TARGET  + ---------------------------------------------
+    // ~168x146px on the TSS-770, roughly 20x17mm. The previous 84px circles
+    // were about 10mm, which is the floor for a fingertip, not a comfortable
+    // target on a wall panel you reach for without looking.
+    const mkStep = (dir, iconName) => {
+      const ic = icon(iconName, U(52), 'var(--text)');
+      const btn = h('div', {
+        style: {
+          flex: '0 0 ' + U(168), height: U(146),
+          'border-radius': U(22),
+          background: 'var(--card-2)', border: '1.5px solid var(--border-2)',
+          display: 'flex', 'align-items': 'center', 'justify-content': 'center'
+        }
+      }, [ic]);
+      // Reads live target on every tap, so rapid presses accumulate instead of
+      // all sending the same render-time value (the v6 bug, AUDIT.md §A1 #4).
+      tappable(btn, () => this._step_(dir), { scale: 0.94, guard: 110 });
+      return { el: btn, ic: ic };
+    };
 
     const minus = mkStep(-1, 'mdi:minus');
     const plus = mkStep(1, 'mdi:plus');
 
-    // ± sit at the outer edges: on a 7" wall panel that is where thumbs land.
-    const setRow = h('div', {
+    const setVal = h('div', {
       style: {
-        display: 'flex', 'align-items': 'center', 'justify-content': 'space-between',
-        width: '100%', 'margin-top': U(-6)
+        'font-size': U(54), 'font-weight': '800', color: 'var(--text)',
+        'font-variant-numeric': 'tabular-nums', 'line-height': '1'
       }
+    });
+    const setLbl = h('div', {
+      class: 'label', style: { 'font-size': U(13), 'margin-top': U(8) }
+    });
+    const setBlock = h('div', {
+      style: {
+        flex: '1 1 auto', height: U(146), 'border-radius': U(22),
+        display: 'flex', 'flex-direction': 'column',
+        'align-items': 'center', 'justify-content': 'center',
+        background: 'var(--card-2)', border: '1.5px solid var(--border)'
+      }
+    }, [setVal, setLbl]);
+
+    const stepRow = h('div', {
+      style: { display: 'flex', 'align-items': 'center', gap: U(14), width: '100%' }
+    }, [minus.el, setBlock, plus.el]);
+
+    // ---- row 4: draggable range, with a room-temp marker ------------------
+    const slider = h('input', { type: 'range', class: 'slider temp' });
+    slider.min = String(this._min);
+    slider.max = String(this._max);
+    slider.step = String(this._step);
+
+    slider.addEventListener('input', (ev) => {
+      ev.stopPropagation();
+      const v = parseFloat(slider.value);
+      this._pending = v;
+      this._hold = Date.now() + 1200;
+      this._paintSetpoint(v, stateOf(this.states, c.entity, 'off'));
+    });
+    slider.addEventListener('change', (ev) => {
+      ev.stopPropagation();
+      const v = parseFloat(slider.value);
+      this._pending = v;
+      this._hold = Date.now() + 1200;
+      this.call('climate', 'set_temperature', { entity_id: c.entity, temperature: v });
+    });
+    // Keep drags off the card beneath.
+    slider.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+    slider.addEventListener('touchstart', (ev) => ev.stopPropagation(), { passive: true });
+
+    // Marker showing where the room actually is on the same scale. Inset by
+    // half a thumb width so it lines up with the thumb's centre travel.
+    const roomPip = h('div', {
+      style: {
+        position: 'absolute', top: '50%', width: U(4), height: U(22),
+        'border-radius': U(2), background: 'var(--text-2)',
+        transform: 'translate(-50%, -50%)', 'pointer-events': 'none',
+        transition: 'left 0.4s ease', opacity: '0.75'
+      }
+    });
+    const pipTrack = h('div', {
+      style: {
+        position: 'absolute', left: U(19), right: U(19), top: '0', bottom: '0',
+        'pointer-events': 'none'
+      }
+    }, [roomPip]);
+
+    const sliderWrap = h('div', {
+      style: { position: 'relative', flex: '1 1 auto', display: 'flex', 'align-items': 'center' }
+    }, [slider, pipTrack]);
+
+    const endLbl = (t) =>
+      h('div', {
+        style: {
+          'font-size': U(15), 'font-weight': '800', color: 'var(--text-3)',
+          'flex-shrink': '0', width: U(34)
+        },
+        text: t
+      });
+
+    const rangeRow = h('div', {
+      style: { display: 'flex', 'align-items': 'center', gap: U(12), width: '100%' }
     }, [
-      minus,
-      h('div', { style: { display: 'flex', 'flex-direction': 'column', 'align-items': 'center' } }, [setVal, setLbl]),
-      plus
+      endLbl(this._min + '°'),
+      sliderWrap,
+      h('div', { style: { width: U(34), 'text-align': 'right' } }, [endLbl(this._max + '°')])
     ]);
 
-    // --- chips ------------------------------------------------------------
+    // ---- row 5: chips ----------------------------------------------------
     const mkChip = (iconName, onTap) => {
       const ic = icon(iconName, U(22), 'var(--text-2)');
       const txt = h('div', { style: { 'font-size': U(17), 'font-weight': '800' } });
       const chip = h('div', {
         style: {
-          display: 'flex', 'align-items': 'center', 'justify-content': 'center', gap: U(8),
-          height: U(62), 'border-radius': U(18),
+          flex: '1 1 0', display: 'flex', 'align-items': 'center', 'justify-content': 'center',
+          gap: U(8), height: U(66), 'border-radius': U(18),
           background: 'var(--card-2)', border: '1px solid var(--border)'
         }
       }, [ic, txt]);
@@ -896,69 +971,30 @@ class ClimateSection extends Section {
       return { el: chip, ic: ic, txt: txt };
     };
 
-    const modeChip = mkChip('mdi:snowflake', () => this._openSheet('mode'));
-    const fanChip = mkChip('mdi:fan', () => this._openSheet('fan'));
+    const modeChip = mkChip('mdi:snowflake', () => this._openSheet());
+    const fanChip = mkChip('mdi:fan', () => this._openSheet());
     const chips = [modeChip.el, fanChip.el];
 
     let vaneChip = null;
     if (c.vane) {
-      vaneChip = mkChip('mdi:arrow-oscillating', () => this._openSheet('vane'));
+      vaneChip = mkChip('mdi:arrow-oscillating', () => this._openSheet());
       chips.push(vaneChip.el);
     }
-
     const chipRow = h('div', {
-      style: {
-        display: 'grid',
-        'grid-template-columns': 'repeat(' + chips.length + ', 1fr)',
-        gap: U(12), width: '100%'
-      }
+      style: { display: 'flex', gap: U(12), width: '100%' }
     }, chips);
 
-    // --- footer stats -----------------------------------------------------
-    const mkStat = (iconName, label) => {
-      const ic = icon(iconName, U(20), 'var(--text-3)');
-      const val = h('div', { style: { 'font-size': U(18), 'font-weight': '800', color: 'var(--text)' } });
-      const lbl = h('div', { class: 'label', style: { 'font-size': U(12) }, text: label });
-      const el = h('div', {
-        style: { display: 'flex', 'align-items': 'center', gap: U(8), 'min-width': '0' }
-      }, [ic, h('div', {}, [val, lbl])]);
-      return { el: el, val: val };
-    };
-
-    const outStat = c.outside ? mkStat('mdi:home-roof', 'OUTDOOR') : null;
-    const pwrStat = c.power ? mkStat('mdi:flash', 'SYSTEM') : null;
-    const iseeStat = c.isee ? mkStat('mdi:motion-sensor', 'I-SEE') : null;
-    const stats = [outStat, pwrStat, iseeStat].filter(Boolean);
-
-    const statRow = stats.length
-      ? h('div', {
-          style: {
-            display: 'flex', 'justify-content': 'space-between', gap: U(10),
-            'padding-top': U(14), 'border-top': '1px solid var(--border)'
-          }
-        }, stats.map((s) => s.el))
-      : null;
-
-    const root = card(
-      [
-        h('div', {
-          style: {
-            display: 'flex', 'flex-direction': 'column', 'align-items': 'center',
-            flex: '1 1 auto', 'justify-content': 'center', 'min-height': '0'
-          }
-        }, [dial, setRow]),
-        chipRow,
-        statRow
-      ],
-      { gap: U(16), height: '100%', padding: U(20) + ' ' + U(24) }
-    );
+    const root = card([topRow, hero, stepRow, rangeRow, chipRow], {
+      gap: U(16), height: '100%', padding: U(20) + ' ' + U(24)
+    });
 
     this._r = {
-      arc: arc, track: track, pip: pip,
-      curTemp: curTemp, badge: badge, badgeIcon: badgeIcon, badgeText: badgeText,
-      setVal: setVal, setLbl: setLbl, minus: minus, plus: plus,
-      modeChip: modeChip, fanChip: fanChip, vaneChip: vaneChip,
-      out: outStat, pwr: pwrStat, isee: iseeStat
+      badge: badge, badgeIcon: badgeIcon, badgeText: badgeText,
+      heroVal: heroVal, heroUnit: heroUnit,
+      setVal: setVal, setLbl: setLbl, setBlock: setBlock,
+      minus: minus, plus: plus,
+      slider: slider, roomPip: roomPip, rangeRow: rangeRow,
+      modeChip: modeChip, fanChip: fanChip, vaneChip: vaneChip
     };
     return root;
   }
@@ -990,64 +1026,52 @@ class ClimateSection extends Section {
     const mode = ent ? ent.state : 'off';
     const modeDef = HVAC_MODES.filter((m) => m.id === mode)[0] || HVAC_MODES[5];
 
-    // -- dial ---------------------------------------------------------------
+    // hero
     const cur = attrOf(st, c.entity, 'current_temperature', null);
-    setText(this._r.curTemp, cur === null ? '--' : String(Math.round(cur)));
+    setText(this._r.heroVal, cur === null ? '--' : (Math.round(cur * 10) / 10).toFixed(1));
 
-    const ratio = cur === null ? 0 : clamp((cur - this._min) / (this._max - this._min), 0, 1);
-    const active = mode === 'off' ? 0 : Math.round(ratio * 310);
-    this._r.arc.setAttribute('stroke-dasharray', active + ' ' + (427 - active));
-    this._r.arc.setAttribute('stroke', mode === 'off' ? 'var(--track)' : modeDef.color);
-    this._r.track.setAttribute('stroke', 'var(--track)');
-
-    // -- setpoint -----------------------------------------------------------
-    this._paintSetpoint(this._target(st), mode);
-
-    // -- action badge -------------------------------------------------------
+    // action badge
     const action = attrOf(st, c.entity, 'hvac_action', 'idle');
     let label;
     if (mode === 'off') label = 'SYSTEM OFF';
     else if (action === 'cooling' || action === 'heating') label = String(action).toUpperCase();
-    else if (action === 'idle') label = mode.toUpperCase() + ' (IDLE)';
+    else if (action === 'idle') label = 'IDLE · AT TARGET';
     else label = mode.toUpperCase() + ' ACTIVE';
-
     setText(this._r.badgeText, label);
     setStyle(this._r.badgeText, 'color', modeDef.color);
-    setStyle(this._r.badge, 'background', modeDef.color + '28');
-    setStyle(this._r.badge, 'border', '1px solid ' + modeDef.color + '59');
+    setStyle(this._r.badge, 'background', modeDef.color + '24');
+    setStyle(this._r.badge, 'border', '1px solid ' + modeDef.color + '55');
     this._r.badgeIcon.setAttribute('icon', modeDef.icon);
     setStyle(this._r.badgeIcon, 'color', modeDef.color);
 
-    // -- chips --------------------------------------------------------------
+    // setpoint + range
+    this._paintSetpoint(this._target(st), mode);
+
+    // room-temp marker on the range track
+    if (cur === null) {
+      setStyle(this._r.roomPip, 'opacity', '0');
+    } else {
+      const ratio = clamp((cur - this._min) / (this._max - this._min), 0, 1);
+      setStyle(this._r.roomPip, 'opacity', '0.75');
+      setStyle(this._r.roomPip, 'left', (ratio * 100).toFixed(2) + '%');
+    }
+
+    // chips
     setText(this._r.modeChip.txt, modeDef.name);
     setStyle(this._r.modeChip.txt, 'color', modeDef.color);
-    setStyle(this._r.modeChip.el, 'border', '1px solid ' + modeDef.color + '59');
+    setStyle(this._r.modeChip.el, 'border', '1px solid ' + modeDef.color + '55');
     setStyle(this._r.modeChip.el, 'background', modeDef.color + '1F');
     this._r.modeChip.ic.setAttribute('icon', modeDef.icon);
     setStyle(this._r.modeChip.ic, 'color', modeDef.color);
 
     const fan = String(attrOf(st, c.entity, 'fan_mode', 'auto')).toLowerCase();
     const fanDef = FAN_SPEEDS.filter((f) => f.id === fan)[0];
-    setText(this._r.fanChip.txt, fanDef ? fanDef.name : fan.toUpperCase());
+    setText(this._r.fanChip.txt, 'FAN ' + (fanDef ? fanDef.name : fan.toUpperCase()));
     setStyle(this._r.fanChip.txt, 'color', 'var(--text)');
 
     if (this._r.vaneChip) {
-      const vane = stateOf(st, c.vane, '--');
-      setText(this._r.vaneChip.txt, String(vane).toUpperCase());
+      setText(this._r.vaneChip.txt, 'VANE ' + vaneLabel(stateOf(st, c.vane, null)));
       setStyle(this._r.vaneChip.txt, 'color', 'var(--text)');
-    }
-
-    // -- footer -------------------------------------------------------------
-    if (this._r.out) {
-      const o = parseFloat(stateOf(st, c.outside, 'NaN'));
-      setText(this._r.out.val, isNaN(o) ? '--°' : Math.round(o) + '°C');
-    }
-    if (this._r.pwr) {
-      const p = parseFloat(stateOf(st, c.power, 'NaN'));
-      setText(this._r.pwr.val, isNaN(p) ? '-- W' : Math.round(p) + ' W');
-    }
-    if (this._r.isee) {
-      setText(this._r.isee.val, stateOf(st, c.isee, 'off') === 'on' ? 'PRESENT' : 'CLEAR');
     }
   }
 
@@ -1056,7 +1080,8 @@ class ClimateSection extends Section {
   }
 
   _paintSetpoint(target, mode) {
-    const disabled = mode === 'auto' || mode === 'fan_only' || mode === 'off';
+    const disabled = NO_SETPOINT.indexOf(mode) !== -1;
+
     let text;
     if (mode === 'off') text = 'OFF';
     else if (mode === 'auto') text = 'AUTO';
@@ -1064,30 +1089,32 @@ class ClimateSection extends Section {
     else text = (target % 1 === 0 ? target : target.toFixed(1)) + '°';
 
     setText(this._r.setVal, text);
-    setStyle(this._r.setVal, 'font-size', disabled ? U(34) : U(46));
+    setStyle(this._r.setVal, 'font-size', disabled ? U(40) : U(54));
     setText(
       this._r.setLbl,
-      mode === 'off' ? 'SYSTEM OFF' : mode === 'auto' ? 'AUTO MODE' : mode === 'fan_only' ? 'FAN MODE' : 'TARGET'
+      mode === 'off' ? 'System off' : mode === 'auto' ? 'Auto mode' : mode === 'fan_only' ? 'Fan mode' : 'Target'
     );
 
-    [this._r.minus, this._r.plus].forEach((b) => {
-      setStyle(b, 'opacity', disabled ? '0.3' : '1');
+    [this._r.minus.el, this._r.plus.el].forEach((b) => {
+      setStyle(b, 'opacity', disabled ? '0.25' : '1');
       setStyle(b, 'pointer-events', disabled ? 'none' : 'auto');
     });
 
-    // Setpoint pip on the dial.
-    const ratio = clamp((target - this._min) / (this._max - this._min), 0, 1);
-    const rad = (ratio * 270 * Math.PI) / 180;
-    this._r.pip.setAttribute('cx', String(Math.round((80 + 68 * Math.cos(rad)) * 100) / 100));
-    this._r.pip.setAttribute('cy', String(Math.round((80 + 68 * Math.sin(rad)) * 100) / 100));
-    const modeDef = HVAC_MODES.filter((m) => m.id === mode)[0] || HVAC_MODES[5];
-    this._r.pip.setAttribute('stroke', modeDef.color);
-    this._r.pip.setAttribute('opacity', disabled ? '0' : '1');
+    // The range row is meaningless without a setpoint — hide it rather than
+    // show a dead control.
+    setStyle(this._r.rangeRow, 'opacity', disabled ? '0' : '1');
+    setStyle(this._r.rangeRow, 'pointer-events', disabled ? 'none' : 'auto');
+
+    if (document.activeElement !== this._r.slider) {
+      const v = String(clamp(target, this._min, this._max));
+      if (this._r.slider.value !== v) this._r.slider.value = v;
+    }
+    this._r.slider.style.setProperty('--thumb', disabled ? ACCENT.off : ACCENT.primary);
   }
 
   /* -- control sheet -- */
 
-  _openSheet(focus) {
+  _openSheet() {
     const st = this.states;
     const c = this.config;
     const mode = stateOf(st, c.entity, 'off');
@@ -1146,7 +1173,7 @@ class ClimateSection extends Section {
               color: sel ? ACCENT.primary : 'var(--text)',
               border: sel ? '1.5px solid ' + ACCENT.primary : '1px solid var(--border)'
             },
-            text: String(opt)
+            text: vaneLabel(opt)
           });
           tappable(btn, () => this.call('select', 'select_option', { entity_id: c.vane, option: opt }), { scale: 0.93 });
           return btn;
@@ -1173,12 +1200,70 @@ class ClimateSection extends Section {
       kids.push(grid(2, [btn]));
     }
 
+    // ---- diagnostics: read-only values that do not belong on the main card --
+    const diag = [];
+
+    if (c.power) {
+      const p = parseFloat(stateOf(st, c.power, 'NaN'));
+      diag.push(this._diagRow(
+        'mdi:flash', 'System power',
+        isNaN(p) ? '--' : Math.round(p) + ' W',
+        'Whole-system compressor draw (multi-split — reported by the living room head)'
+      ));
+    }
+
+    if (c.isee) {
+      // i-see is Mitsubishi's 3D infrared sensor: it scans the room's
+      // temperature distribution and steers airflow toward hot/cold spots.
+      // It is a unit feature, not an occupancy sensor — an earlier revision of
+      // this card showed it as "PRESENT / CLEAR", which was wrong.
+      // HA exposes it read-only (binary_sensor, no switch), so it cannot be
+      // toggled from here; enable it on the unit/remote.
+      const on = stateOf(st, c.isee, 'off') === 'on';
+      diag.push(this._diagRow(
+        'mdi:radar', 'i-see sensor',
+        on ? 'ACTIVE' : 'INACTIVE',
+        'Infrared room scan steering airflow to hot/cold spots. Read-only — set on the unit.',
+        on ? ACCENT.good : null
+      ));
+    }
+
+    if (diag.length) {
+      kids.push(h('div', { class: 'label', text: 'Diagnostics' }));
+      kids.push(h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: U(10) } }, diag));
+    }
+
     this.openSheet(
       this.config.name || 'Climate',
       'mdi:hvac',
       h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: U(14) } }, kids)
     );
-    void focus;
+  }
+
+  _diagRow(iconName, label, value, note, valueColor) {
+    return h('div', {
+      style: {
+        display: 'flex', 'align-items': 'center', gap: U(14),
+        background: 'var(--card-2)', border: '1px solid var(--border)',
+        'border-radius': U(16), padding: U(14) + ' ' + U(18)
+      }
+    }, [
+      icon(iconName, U(24), 'var(--text-2)'),
+      h('div', { style: { flex: '1 1 auto', 'min-width': '0' } }, [
+        h('div', { style: { 'font-size': U(18), 'font-weight': '800', color: 'var(--text)' }, text: label }),
+        h('div', {
+          style: { 'font-size': U(14), 'font-weight': '600', color: 'var(--text-3)', 'margin-top': U(2) },
+          text: note
+        })
+      ]),
+      h('div', {
+        style: {
+          'font-size': U(20), 'font-weight': '800', 'flex-shrink': '0',
+          color: valueColor || 'var(--text)'
+        },
+        text: value
+      })
+    ]);
   }
 }
 
@@ -1408,6 +1493,7 @@ class MediaSection extends Section {
     const idle = !ent || ent.state === 'off' || ent.state === 'idle' || ent.state === 'unavailable';
     if (this.config.hide_when_idle && idle) {
       setStyle(bar, 'display', 'none');
+      this._syncTicker(null); // don't tick against a hidden bar
       return;
     }
     setStyle(bar, 'display', 'flex');
@@ -1475,19 +1561,8 @@ class MediaSection extends Section {
 
     // -- transport ----------------------------------------------------------
     this._r.playIcon.setAttribute('icon', ent.state === 'playing' ? 'mdi:pause' : 'mdi:play');
-
-    const dur = parseFloat(a.media_duration) || 0;
-    let position = parseFloat(a.media_position) || 0;
-    if (ent.state === 'playing' && a.media_position_updated_at) {
-      // media_position is a snapshot; advance it by wall time since the update
-      // so the readout is honest between HA pushes.
-      const drift = (Date.now() - new Date(a.media_position_updated_at).getTime()) / 1000;
-      if (drift > 0 && drift < 3600) position = Math.min(dur || position + drift, position + drift);
-    }
-    setText(this._r.pos, fmtTime(position));
-    setText(this._r.dur, fmtTime(dur));
-    this._r.seek.max = String(dur > 0 ? dur : 100);
-    if (document.activeElement !== this._r.seek) this._r.seek.value = String(position);
+    this._paintProgress(ent);
+    this._syncTicker(ent);
 
     // -- volume -------------------------------------------------------------
     const muted = !!a.is_volume_muted;
@@ -1499,6 +1574,100 @@ class MediaSection extends Section {
       if (this._r.vol.value !== String(pct)) this._r.vol.value = String(pct);
       setText(this._r.volTxt, muted ? 'MUTED' : pct + '%');
     }
+  }
+
+  /**
+   * Paint elapsed/duration and the seek position.
+   *
+   * `media_position` is a snapshot taken at `media_position_updated_at`; HA only
+   * re-sends it when something else about the player changes. Rendering it raw
+   * leaves the timeline parked at whatever it was on the last state push, which
+   * reads as a frozen UI.
+   */
+  _paintProgress(ent) {
+    const a = ent.attributes || {};
+    const dur = parseFloat(a.media_duration) || 0;
+
+    const base = this._positionBase(ent);
+    let position = base.pos;
+    if (ent.state === 'playing') {
+      const since = (Date.now() - base.at) / 1000;
+      // Guard against a bogus/stale anchor running the counter away.
+      if (since > 0 && since < 86400) position += since;
+    }
+    if (dur > 0) position = Math.min(position, dur);
+
+    setText(this._r.pos, fmtTime(position));
+    setText(this._r.dur, fmtTime(dur));
+
+    const max = String(dur > 0 ? dur : 100);
+    if (this._r.seek.max !== max) this._r.seek.max = max;
+    // Don't fight the user mid-drag.
+    if (document.activeElement !== this._r.seek) {
+      const v = String(Math.round(position));
+      if (this._r.seek.value !== v) this._r.seek.value = v;
+    }
+  }
+
+  /**
+   * The (position, timestamp) pair to extrapolate playback from.
+   *
+   * Normally HA gives us `media_position_updated_at` and we anchor to that.
+   * Not every integration sets it though, and without an anchor the timeline
+   * sits at whatever the last state push said — the frozen-counter symptom.
+   * So when it is missing, anchor to the moment we first observed this
+   * position for this piece of media and extrapolate from our own clock.
+   */
+  _positionBase(ent) {
+    const a = ent.attributes || {};
+    const raw = parseFloat(a.media_position) || 0;
+
+    const stamp = a.media_position_updated_at;
+    if (stamp) {
+      const t = new Date(stamp).getTime();
+      if (!isNaN(t)) return { pos: raw, at: t };
+    }
+
+    const key = (a.media_content_id || a.media_title || '') + '|' + raw;
+    if (!this._posAnchor || this._posAnchor.key !== key) {
+      this._posAnchor = { key: key, pos: raw, at: Date.now() };
+    }
+    return { pos: this._posAnchor.pos, at: this._posAnchor.at };
+  }
+
+  /**
+   * Run a 1s ticker only while something is actually playing.
+   *
+   * Deliberately cheap: each tick writes two text nodes and one input value,
+   * and only when they differ. That is a rounding error next to v6, which
+   * rebuilt the entire media bar's innerHTML — including a fresh <style> block
+   * — on every state push. The ticker stops on pause/idle and paints nothing
+   * while the screensaver is up, so the "no work behind the overlay" guarantee
+   * in panel-core still holds.
+   */
+  _syncTicker(ent) {
+    const playing = !!ent && ent.state === 'playing';
+
+    if (playing && !this._tick) {
+      this._tick = setInterval(() => {
+        const saver = this.panel._saver;
+        if (saver && saver.visible) return;
+        const live = this._active(this.states);
+        if (!live || live.state !== 'playing') {
+          this._syncTicker(live);
+          return;
+        }
+        this._paintProgress(live);
+      }, 1000);
+    } else if (!playing && this._tick) {
+      clearInterval(this._tick);
+      this._tick = null;
+    }
+  }
+
+  destroy() {
+    if (this._tick) clearInterval(this._tick);
+    this._tick = null;
   }
 
   themeChanged() {

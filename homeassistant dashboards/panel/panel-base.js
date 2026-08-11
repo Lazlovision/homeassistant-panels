@@ -124,6 +124,40 @@ const WEATHER_ICONS = {
 };
 export const weatherIcon = (s) => WEATHER_ICONS[s] || 'mdi:weather-partly-cloudy';
 
+/**
+ * Human-readable weather condition.
+ *
+ * HA condition slugs are not consistently delimited: some are hyphenated
+ * ("clear-night") but the compound ones are not ("partlycloudy", "snowyrainy").
+ * Splitting on the hyphen alone renders "PARTLYCLOUDY" as one smushed word,
+ * so map them explicitly rather than trying to guess word boundaries.
+ */
+const WEATHER_LABELS = {
+  'clear-night': 'Clear',
+  cloudy: 'Cloudy',
+  exceptional: 'Severe',
+  fog: 'Fog',
+  hail: 'Hail',
+  lightning: 'Thunderstorms',
+  'lightning-rainy': 'Thunderstorms',
+  partlycloudy: 'Partly Cloudy',
+  pouring: 'Heavy Rain',
+  rainy: 'Rain',
+  snowy: 'Snow',
+  'snowy-rainy': 'Sleet',
+  sunny: 'Sunny',
+  windy: 'Windy',
+  'windy-variant': 'Windy'
+};
+export function weatherLabel(s) {
+  if (!s) return '';
+  if (WEATHER_LABELS[s]) return WEATHER_LABELS[s];
+  // Unknown slug: split on separators and title-case what we can.
+  return String(s)
+    .replace(/[-_]+/g, ' ')
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
 /* ==========================================================================
  * 2. Touch
  * ========================================================================== */
@@ -393,6 +427,16 @@ export const CSS = `
   box-shadow: 0 1px calc(4 * var(--u)) rgba(0,0,0,0.35);
 }
 
+/* Temperature range: slim track, large grabbable thumb. The thumb is 38u so
+   the climate section's room-temp marker is inset by 19u to match its centre
+   travel — keep those two numbers in step. */
+.slider.temp { height: calc(14 * var(--u)); border-radius: calc(7 * var(--u)); }
+.slider.temp::-webkit-slider-thumb {
+  width: calc(38 * var(--u));
+  height: calc(38 * var(--u));
+  border-width: calc(3 * var(--u));
+}
+
 /* Scrollable light list for rooms with many fixtures. Momentum scrolling,
    scrollbar hidden — the list is sized so a partial row peeks, which is what
    signals scrollability on a touch panel. */
@@ -428,6 +472,8 @@ export const CSS = `
   max-width: calc(100vw - 80 * var(--u));
   max-height: calc(100vh - 60 * var(--u));
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
   padding: calc(24 * var(--u)) calc(30 * var(--u));
   display: flex;
   flex-direction: column;
@@ -460,21 +506,58 @@ export const CSS = `
 /* Children never take pointer events, so a tap anywhere lands on #saver. */
 #saver > * { pointer-events: none; }
 
+/* Drift layer: transform-only, long ease so the movement is imperceptible. */
+#saver-inner {
+  position: absolute;
+  inset: 0;
+  transition: transform 12s ease-in-out;
+  will-change: transform;
+}
+
 #saver-left {
   position: absolute;
   left: 0; width: 50%;
+  top: 50%;
+  transform: translateY(-50%);
   display: flex; flex-direction: column;
   align-items: center; justify-content: center;
   padding-right: calc(20 * var(--u));
 }
+#saver-room {
+  font-size: calc(17 * var(--u));
+  font-weight: 800;
+  letter-spacing: 0.3em;
+  text-transform: uppercase;
+  color: rgba(255,255,255,0.14);
+  margin-top: calc(18 * var(--u));
+}
+.saver-sub {
+  font-size: calc(19 * var(--u));
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  margin-top: calc(3 * var(--u));
+}
 #saver-time {
+  display: flex;
+  align-items: baseline;
+  gap: calc(14 * var(--u));
+  color: rgba(255,255,255,0.45);
+  margin-bottom: calc(12 * var(--u));
+  white-space: nowrap;
+}
+#saver-clock {
   font-size: calc(140 * var(--u));
   font-weight: 800;
   letter-spacing: -0.03em;
   line-height: 1;
   font-variant-numeric: tabular-nums;
-  color: rgba(255,255,255,0.45);
-  margin-bottom: calc(12 * var(--u));
+}
+#saver-ampm {
+  font-size: calc(42 * var(--u));
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  line-height: 1;
+  opacity: 0.65;
 }
 #saver-date {
   font-size: calc(24 * var(--u));
@@ -485,6 +568,8 @@ export const CSS = `
 #saver-right {
   position: absolute;
   right: 0; width: 50%;
+  top: 50%;
+  transform: translateY(-50%);
   display: flex; flex-direction: column;
   align-items: flex-start; justify-content: center;
   padding-left: calc(60 * var(--u));
@@ -569,6 +654,14 @@ export class Section {
 
   /** Called when the day/night palette flips. Most sections need nothing. */
   themeChanged(_isNight) {}
+
+  /**
+   * Release anything that outlives a render — timers, listeners bound outside
+   * this section's own DOM. Called when the card is disconnected or its config
+   * is replaced. Most sections need nothing; only override if you started
+   * something that would otherwise keep running.
+   */
+  destroy() {}
 
   // -- conveniences ---------------------------------------------------------
   call(domain, service, data) {

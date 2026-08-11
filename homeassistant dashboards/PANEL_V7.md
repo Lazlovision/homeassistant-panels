@@ -110,8 +110,10 @@ takes the leftover space in its column.
 | `air` | purifier pill + control sheet | `fan`, `pm25`, `pm1`, `pm10`, `particles`, `filter`, `led`, `lock` |
 | `scenes` | scene row with active-state highlight | `items[].name/icon/actions/match` |
 | `lights` | light list with brightness | `scroll`, `items[].entity/name/icon/accent/color` |
-| `climate` | dial, setpoint, chips → sheet | `entity`, `outside`, `power`, `vane`, `isee`, `night_mode`, `min`, `max`, `step` |
+| `climate` | hero temp, ± setpoint, range, chips → sheet | `entity`, `vane`, `night_mode`, `min`, `max`, `step`, `power`*, `isee`* |
 | `media` | transport bar | `entities`, `hide_when_idle`, `enrich: plex` |
+
+<sub>* sheet-only — see "Climate layout" below.</sub>
 | `vacuum` | vacuum status + actions | `entity`, `status`, `battery`, `room` |
 | `climate-all` | whole-home HVAC presets | `rooms[]`, `presets[]` |
 
@@ -142,6 +144,32 @@ match:
 **`media.enrich: plex`** asks the Plex server for a title when `media_title` is empty
 (some Plex clients never populate it). The token is read at runtime from
 `entity_picture`; nothing secret goes in the config. See `AUDIT.md` §A2.
+
+### Climate layout
+
+The card carries only what you glance at or touch: room temperature, the target,
+and ± . Three things deliberately live in the sheet instead:
+
+- **`outside`** is not a climate option at all any more. Outdoor temperature belongs
+  to the header `weather` pill; having it in both places was pure duplication.
+- **`power`** is not glanceable — you look at it when you're curious, not in passing.
+- **`isee`** is Mitsubishi's i-see: an infrared sensor that scans the room's temperature
+  distribution and steers airflow toward hot/cold spots. **It is not an occupancy
+  sensor**, though it detects people as part of doing that job. An earlier revision
+  showed it on the main card as "PRESENT / CLEAR", which misrepresented it.
+  HA exposes it as a **read-only `binary_sensor` with no matching switch**, so the
+  sheet shows it as status, not a toggle — enable or disable it on the unit/remote.
+  If the ESPHome bridge ever exposes a switch, this becomes a one-line change.
+
+The earlier SVG arc dial is gone. It looked like a thermostat but could not be
+dragged, so it spent ~236×236px restating a number the hero text already showed.
+The horizontal range that replaced it does the same job — placing the target within
+the range — but is draggable, and shows the room's actual temperature as a second
+marker so you can see which way the room is heading.
+
+± are 168×146px (~20×17mm on the TSS-770). The previous 84px circles were about
+10mm — the floor for a fingertip, not comfortable on a wall panel you reach for
+without looking.
 
 ---
 
@@ -182,6 +210,27 @@ bodyNode)`, `closeSheet()`, `panel.moreInfo(entityId)`.
 Use `setText` / `setStyle` from `panel-base.js` rather than assigning directly — they
 skip the write when the value is unchanged, which is most of the time.
 
+If a section starts anything that outlives a render — a timer, a listener bound outside
+its own DOM — override `destroy()` to release it. The card calls it on disconnect and on
+config replacement. `media` is the only section that currently needs this.
+
+### Timers
+
+The rule is that nothing runs unless it is both visible and changing:
+
+| Timer | Rate | Runs when |
+|---|---|---|
+| header clock | 1/min, minute-aligned | always |
+| screensaver clock + drift | 1/min, minute-aligned | only while the saver is visible |
+| media position | 1/s | only while a player is `playing` **and** the saver is hidden |
+
+The media ticker writes two text nodes and one input value per tick, and only when they
+differ. That is what stops the timeline reading as frozen: `media_position` is a snapshot
+taken at `media_position_updated_at`, and HA only re-sends it when something else about the
+player changes, so rendering it raw parks the counter between pushes. Where an integration
+omits that timestamp entirely, the section anchors to when it first saw the position and
+extrapolates from its own clock.
+
 ---
 
 ## 7. The screensaver
@@ -202,6 +251,20 @@ Also: the clock interval is aligned to the minute boundary so it fires 60 times 
 rather than 120, and the minimum-display guard is 300 ms rather than v6's 1500 ms — that
 guard only existed to filter synthetic events V7 no longer listens for, so wake is
 correspondingly snappier.
+
+### Screensaver content
+
+- **Weather condition** is rendered through `weatherLabel()`. HA's condition slugs are
+  inconsistently delimited — `clear-night` is hyphenated but `partlycloudy` is not — so
+  splitting on the hyphen produced the smushed "PARTLYCLOUDY". They are mapped explicitly.
+- **Clock and meridiem are separate elements.** "10:52 AM" all at 140u overflows the
+  half-width column and clips at the screen edge. AM/PM is demoted to 42u.
+- **`name`** (optional) prints the room dimly under the date, so you can tell which panel
+  you're looking at once there are four of them.
+- **Anti-burn-in drift.** The whole layer creeps along a slow two-period path. It costs one
+  `transform` write per minute, piggybacking on the clock tick that already runs — no extra
+  timer, composited, no layout or repaint. A wall panel holds the same static frame for
+  hours; LCDs do develop image persistence.
 
 **wallpanel is deliberately not used.** It is a document-level overlay owned by another
 module, which is exactly the multi-owner arrangement that produced these bugs. One owner,

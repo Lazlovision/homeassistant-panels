@@ -25,6 +25,7 @@ views:
 
     screensaver:
       idle: 180                # seconds of inactivity; 0 disables entirely
+      name: Office             # shown dimly under the date — which panel is this
       climate: climate.air_conditioner_office_climate
       weather: weather.forecast_home
 
@@ -130,15 +131,21 @@ views:
         name: Office AC
         grow: 1
         entity: climate.air_conditioner_office_climate
-        outside: sensor.air_conditioner_office_outside_air_temp
-        # INTENTIONAL — not the office sensor. This is a multi-split system: the
-        # living room head reports whole-system compressor draw while the office
-        # and bedroom heads barely register (728 W vs 11 W). Confirmed with the
-        # owner 2026-08-10; do not "correct" this. (AUDIT.md §A1b)
-        power: sensor.air_conditioner_living_room_input_power
+        # Outdoor temp intentionally NOT set here — it is already in the header
+        # weather pill, and showing it twice was pure duplication.
         vane: select.air_conditioner_office_vertical_vane
-        isee: binary_sensor.air_conditioner_office_i_see_sensor
         night_mode: switch.air_conditioner_office_night_mode
+        # Sheet-only values. Neither is glanceable enough to earn space on the
+        # main card:
+        #   power — INTENTIONAL that this is the living room sensor. Multi-split
+        #     system; the LR head reports whole-system compressor draw while the
+        #     office and bedroom heads barely register (728 W vs 11 W). Confirmed
+        #     with the owner 2026-08-10; do not "correct" it. (AUDIT.md §A1b)
+        #   isee — Mitsubishi's infrared room-scan feature that steers airflow to
+        #     hot/cold spots. NOT an occupancy sensor. HA exposes it read-only
+        #     (binary_sensor, no switch), so it shows as status, not a toggle.
+        power: sensor.air_conditioner_living_room_input_power
+        isee: binary_sensor.air_conditioner_office_i_see_sensor
         min: 16
         max: 30
         step: 0.5

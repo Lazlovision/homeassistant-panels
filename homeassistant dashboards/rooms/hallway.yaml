@@ -32,6 +32,7 @@ views:
 
     screensaver:
       idle: 180
+      name: Home
       climate: climate.air_conditioner_living_room_climate
       weather: weather.forecast_home
 

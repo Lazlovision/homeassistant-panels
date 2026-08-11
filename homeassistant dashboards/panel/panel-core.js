@@ -19,7 +19,8 @@
  */
 
 import {
-  VERSION, h, icon, tappable, setText, stateOf, attrOf, weatherIcon,
+  VERSION, h, icon, tappable, setText, setStyle, stateOf, attrOf,
+  weatherIcon, weatherLabel,
   THEMES, ACCENT, CSS, injectGlobalCSS, tryConstructSheet
 } from './panel-base.js';
 import { SECTIONS } from './panel-sections.js';
@@ -50,6 +51,7 @@ class RoomPanelCard extends HTMLElement {
     if (this._built) {
       // Live config edits. Only happens in the HA card editor.
       this._built = false;
+      this._destroySections();
       this._sections = [];
       this._prev = {};
       if (this._saver) this._saver.destroy();
@@ -109,6 +111,17 @@ class RoomPanelCard extends HTMLElement {
     if (this._raf) cancelAnimationFrame(this._raf);
     this._raf = 0;
     if (this._saver) this._saver.destroy();
+    this._destroySections();
+  }
+
+  _destroySections() {
+    for (let i = 0; i < this._sections.length; i++) {
+      try {
+        this._sections[i].destroy();
+      } catch (err) {
+        console.error('room-panel-card: section destroy failed', err);
+      }
+    }
   }
 
   /* ---- build ---- */
@@ -411,29 +424,54 @@ class Screensaver {
     const white = { bright: 'rgba(255,255,255,0.45)', dim: 'rgba(255,255,255,0.22)' };
     const cyan = { bright: 'rgba(100,211,255,0.35)', dim: 'rgba(100,211,255,0.20)' };
 
-    const mk = (labelText, iconName, accent) => {
+    // `sub` adds a third line under the value — used for the weather condition,
+    // which previously got jammed onto the end of the temperature.
+    const mk = (labelText, iconName, accent, withSub) => {
       const lbl = h('div', { class: 'saver-lbl', text: labelText, style: { color: accent.dim } });
       const val = h('div', { class: 'saver-val', style: { color: accent.bright } });
+      const stack = [lbl, val];
+      let sub = null;
+      if (withSub) {
+        sub = h('div', { class: 'saver-sub', style: { color: accent.dim } });
+        stack.push(sub);
+      }
       const ic = icon(iconName, 'calc(42 * var(--u))', accent.bright);
       const row = h('div', { class: 'saver-row' }, [
         ic,
-        h('div', { style: { display: 'flex', 'flex-direction': 'column' } }, [lbl, val])
+        h('div', { style: { display: 'flex', 'flex-direction': 'column' } }, stack)
       ]);
-      return { row: row, lbl: lbl, val: val, ic: ic };
+      return { row: row, lbl: lbl, val: val, sub: sub, ic: ic };
     };
 
-    const time = h('div', { id: 'saver-time' });
+    // Clock and meridiem are separate elements: "10:52 AM" all at 140u overflows
+    // the half-width column and clips at the screen edge. Demoting AM/PM also
+    // reads better — the hour is what you glance at.
+    const clockVal = h('span', { id: 'saver-clock' });
+    const clockAm = h('span', { id: 'saver-ampm' });
+    const time = h('div', { id: 'saver-time' }, [clockVal, clockAm]);
     const date = h('div', { id: 'saver-date' });
-    const left = h('div', { id: 'saver-left' }, [time, date]);
+    const leftKids = [time, date];
+    // Which panel am I looking at? Useful once there are four of them.
+    if (this.cfg.name) {
+      leftKids.push(h('div', { id: 'saver-room', text: this.cfg.name }));
+    }
+    const left = h('div', { id: 'saver-left' }, leftKids);
 
     const cur = mk('CURRENT', 'mdi:thermometer', white);
     const tgt = mk('TARGET', 'mdi:target', cyan);
-    const out = mk('OUTDOOR', 'mdi:weather-partly-cloudy', white);
+    const out = mk('OUTDOOR', 'mdi:weather-partly-cloudy', white, true);
     const right = h('div', { id: 'saver-right' }, [cur.row, tgt.row, out.row]);
 
-    this._els = { time: time, date: date, cur: cur, tgt: tgt, out: out };
+    // Wrapper exists purely so the anti-burn-in drift has a single node to
+    // transform. Transform only — no layout, no paint of the text itself.
+    const inner = h('div', { id: 'saver-inner' }, [left, right]);
 
-    const overlay = h('div', { id: 'saver', hidden: '' }, [left, right]);
+    this._els = {
+      clock: clockVal, ampm: clockAm, date: date,
+      cur: cur, tgt: tgt, out: out, inner: inner
+    };
+
+    const overlay = h('div', { id: 'saver', hidden: '' }, [inner]);
 
     // pointerdown for first-frame dismissal; touchend/mouseup as the fallback
     // path on WebViews without pointer events. Never 'click'.
@@ -534,7 +572,8 @@ class Screensaver {
     if (hrs === 0) hrs = 12;
 
     const e = this._els;
-    setText(e.time, hrs + ':' + (mins < 10 ? '0' : '') + mins + ' ' + ampm);
+    setText(e.clock, hrs + ':' + (mins < 10 ? '0' : '') + mins);
+    setText(e.ampm, ampm);
     setText(e.date, DAYS[now.getDay()] + ', ' + MONTHS[now.getMonth()] + ' ' + now.getDate());
 
     const climate = this.cfg.climate;
@@ -546,12 +585,33 @@ class Screensaver {
     const wId = this.cfg.weather;
     const wState = stateOf(states, wId, null);
     const wTemp = attrOf(states, wId, 'temperature', null);
-    setText(
-      e.out.val,
-      (wTemp === null ? '--°' : Math.round(wTemp) + '°C') +
-        (wState ? '  ' + wState.replace(/-/g, ' ').toUpperCase() : '')
-    );
+    setText(e.out.val, wTemp === null ? '--°' : Math.round(wTemp) + '°C');
+    // Condition gets its own line. Previously it was concatenated onto the
+    // temperature and upper-cased, which rendered "19°C PARTLYCLOUDY".
+    setText(e.out.sub, weatherLabel(wState));
     if (wState) e.out.ic.setAttribute('icon', weatherIcon(wState));
+
+    this._drift();
+  }
+
+  /**
+   * Anti-burn-in drift.
+   *
+   * A wall panel sits on the same static frame for hours, and LCDs do develop
+   * image persistence. Nudging the whole layer along a slow path avoids that.
+   *
+   * Costs one style write per minute, piggybacking on the clock tick that
+   * already runs — no extra timer. It animates `transform` only, so it is
+   * composited: no layout, no repaint of the text.
+   */
+  _drift() {
+    const el = this._els.inner;
+    if (!el) return;
+    // Two incommensurate periods so the path does not visibly repeat.
+    const t = Date.now() / 60000;
+    const x = Math.sin(t / 7) * 16;
+    const y = Math.cos(t / 11) * 11;
+    setStyle(el, 'transform', 'translate3d(' + x.toFixed(1) + 'px, ' + y.toFixed(1) + 'px, 0)');
   }
 
   destroy() {

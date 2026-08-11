@@ -25,6 +25,7 @@ views:
 
     screensaver:
       idle: 180
+      name: Living Room
       climate: climate.air_conditioner_living_room_climate
       weather: weather.forecast_home
 
@@ -141,10 +142,12 @@ views:
         name: Living Room AC
         grow: 1
         entity: climate.air_conditioner_living_room_climate
-        outside: sensor.air_conditioner_living_room_outside_air_temp
-        power: sensor.air_conditioner_living_room_input_power
+        # Outdoor temp lives in the header weather pill only — see office.yaml.
         vane: select.air_conditioner_living_room_vertical_vane
         night_mode: switch.air_conditioner_living_room_night_mode
+        # Sheet-only. This head is the one that reports whole-system draw.
+        power: sensor.air_conditioner_living_room_input_power
+        isee: binary_sensor.air_conditioner_living_room_i_see_sensor
         min: 16
         max: 30
         step: 0.5
