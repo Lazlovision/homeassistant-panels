@@ -1,0 +1,148 @@
+# ============================================================================
+# Hallway / front door panel — V7 (room-panel-card)
+# Target: Crestron TSS-1070, 1920x1200  ·  Deploy: python scratch/deploy_panel.py hallway
+#
+# The whole-home panel: what you touch on the way in and on the way out.
+# Not a room controller — coming/going presets across every AC, a full-house
+# vacuum run, and the two lights you actually pass.
+#
+# The 1070 is the same 16:10 aspect as the 770, and every dimension in the card
+# is a multiple of --u (= 100vw/1280), so this scales 1.5x with no breakpoints
+# and no separate layout.
+#
+# UNTESTED — panel hardware not yet purchased. Entity IDs verified against live
+# HA 2026-08-10; layout proportions verified only at 1280x800.
+# ============================================================================
+kiosk_mode:
+  kiosk: true
+  hide_header: true
+  hide_sidebar: true
+
+title: Hallway V7
+path: hallway-v7
+
+views:
+- title: Hallway
+  path: hallway-v7
+  type: panel
+  badges: []
+  cards:
+  - type: custom:room-panel-card
+    theme: auto
+
+    screensaver:
+      idle: 180
+      name: Home
+      climate: climate.air_conditioner_living_room_climate
+      weather: weather.forecast_home
+
+    sections:
+      header:
+      - kind: header
+        name: Home
+        clock: true
+      - kind: weather
+        entity: weather.forecast_home
+        outside: sensor.air_conditioner_living_room_outside_air_temp
+
+      left:
+      - kind: scenes
+        items:
+        - name: ARRIVE
+          icon: mdi:home-import-outline
+          actions:
+          - service: light.turn_on
+            data: { entity_id: light.hallway_main_lights, brightness_pct: 100 }
+          - service: light.turn_on
+            data: { entity_id: light.living_room_spot_light, brightness_pct: 80 }
+          - service: climate.set_hvac_mode
+            data: { entity_id: climate.air_conditioner_living_room_climate, hvac_mode: cool }
+
+        - name: LEAVE
+          icon: mdi:home-export-outline
+          actions:
+          - service: light.turn_off
+            data:
+              entity_id:
+              - light.hallway_main_lights
+              - light.kitchen_main_lights
+              - light.living_room_spot_light
+              - light.dining_room_chandelier
+              - light.tall_lamp_floor_lamp
+              - light.tall_lamp_tall_lamp
+              - light.small_globe_lamp_small_globe_lamp
+              - light.small_globe_lamp_small_lamp
+              - light.master_bedroom_main_lights
+              - light.office_main_lights
+          - service: climate.set_hvac_mode
+            data: { entity_id: climate.air_conditioner_living_room_climate, hvac_mode: 'off' }
+          - service: climate.set_hvac_mode
+            data: { entity_id: climate.air_conditioner_office_climate, hvac_mode: 'off' }
+          - service: climate.set_hvac_mode
+            data: { entity_id: climate.air_conditioner_bedroom_climate, hvac_mode: 'off' }
+
+        - name: GOODNIGHT
+          icon: mdi:weather-night
+          actions:
+          - service: light.turn_off
+            data:
+              entity_id:
+              - light.hallway_main_lights
+              - light.kitchen_main_lights
+              - light.living_room_spot_light
+              - light.dining_room_chandelier
+              - light.office_main_lights
+          - service: climate.set_temperature
+            data: { entity_id: climate.air_conditioner_bedroom_climate, hvac_mode: cool, temperature: 22.5 }
+
+      - kind: lights
+        scroll: false
+        grow: 1
+        items:
+        - entity: light.hallway_main_lights
+          name: Hallway
+          icon: mdi:light-recessed
+        - entity: light.kitchen_main_lights
+          name: Kitchen
+          icon: mdi:countertop
+          accent: '#FF9F0A'
+
+      right:
+      # Whole-home climate: presets act on every AC at once, with a live
+      # per-room strip underneath so the house reads at a glance from the door.
+      - kind: climate-all
+        name: Whole home climate
+        rooms:
+        - name: LIVING
+          entity: climate.air_conditioner_living_room_climate
+        - name: OFFICE
+          entity: climate.air_conditioner_office_climate
+        - name: BEDROOM
+          entity: climate.air_conditioner_bedroom_climate
+        presets:
+        - name: HOME
+          icon: mdi:home
+          hvac_mode: cool
+          temperature: 22
+        - name: AWAY
+          icon: mdi:home-export-outline
+          hvac_mode: 'off'
+        - name: NIGHT
+          icon: mdi:weather-night
+          hvac_mode: cool
+          temperature: 23
+
+      - kind: vacuum
+        name: Roborock Q Revo
+        grow: 1                # fills the column under climate-all
+        entity: vacuum.roborock_q_revo
+        status: sensor.roborock_q_revo_status
+        battery: sensor.roborock_q_revo_battery
+        room: sensor.roborock_q_revo_current_room
+
+      dock:
+      - kind: media
+        entities:
+        - media_player.living_room_speaker
+        - media_player.television
+        hide_when_idle: true

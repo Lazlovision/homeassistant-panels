@@ -10,11 +10,15 @@
 Complete these steps **before writing any code**:
 
 1. **Read this entire file** — you are here
-2. **Read `crestron_viewport_guide.md`** — viewport specs, shadow DOM architecture, pinning pattern, WebView quirks
-3. **Read `LOVELACE_REFERENCE.md`** — CSS/typography standards, zero-flash optimizations
-4. **Check `scratch/` for existing scripts** — NEVER write new push or screenshot code
-5. **Check `office_v6.yaml` for existing patterns** — reuse existing JS/CSS before writing new
-6. **Read `Design/DESIGN.md`** — design tokens, colors, typography spec
+2. **Identify which generation you are touching** — V7 (`rooms/`, `panel/`) or v6
+   (`office_v6.yaml`). They are independent; see §1.
+3. **If V7: read `PANEL_V7.md`.** If v6: read `crestron_viewport_guide.md` for the
+   viewport/shadow-DOM/pinning pattern.
+4. **Read `AUDIT.md`** — what was wrong, what was fixed, what is intentional and must not
+   be "corrected"
+5. **Read `LOVELACE_REFERENCE.md`** — CSS/typography standards
+6. **Check `scratch/` for existing scripts** — NEVER write new push or screenshot code
+7. **Read `Design/DESIGN.md`** — design tokens, colors, typography spec
 
 **Golden rule: Read existing code and docs before writing anything new.**
 
@@ -22,12 +26,36 @@ Complete these steps **before writing any code**:
 
 ## 1. Project Overview
 
-This repository manages a **Home Assistant Lovelace dashboard** deployed to a **Crestron TSS-770** (7" touch panel, Android 8.1, Chromium-based WebView, 1280x800 viewport). The dashboard controls office climate, lighting, scenes, and media playback.
+This repository manages **Home Assistant Lovelace dashboards** deployed to **Crestron TSS-770** panels (7", Android 8.1, Chromium 87 WebView, 1280x800). They control climate, lighting, scenes, air quality, and media playback.
 
 **Target device:** Crestron TSS-770 at `10.10.10.100`
 **HA instance:** `http://10.10.10.100:8123`
-**Panel URL:** `/office-panel`
 **HA version:** 2026.7.3
+
+### Two generations exist — V7 is what the physical panel loads
+
+> **`/office-panel` — the URL the physical Crestron panel is fixed on — was promoted to V7
+> on 2026-08-10.** The panel cannot be repointed at a different URL from here (no access to
+> the Crestron project itself), so "switching the panel" means overwriting what HA serves
+> at that URL, via `deploy_panel.py --promote`. See §3.1.
+
+| | v6 (fallback) | **V7 (live)** |
+|---|---|---|
+| URL | `/office-panel` *(overwritten, see below)* | `/office-panel` + `/office-v7` (dev) |
+| Lead file | `office_v6.yaml` (2,131 lines) | `rooms/<room>.yaml` (~150 lines) + `panel/*.js` |
+| Approach | button-card templates | custom card module `room-panel-card` |
+| Deploy | `scratch/push_clean_v6.py` | `scratch/deploy_panel.py <room> [--promote]` |
+| Docs | this file | **`PANEL_V7.md`** |
+
+**⚠️ `push_clean_v6.py` still writes to `/office-panel` unconditionally.** Running it now
+will silently revert the live panel to v6 — which is the intended rollback path if V7
+needs to come down, but don't run it out of habit while V7 is live. Confirm which
+generation you mean to touch before pushing anything.
+
+**If you are working on V7, read `PANEL_V7.md` — most of §6 below describes v6 problems
+that V7 solves structurally.** Read `AUDIT.md` for why V7 exists and what it measured.
+
+v6's files remain intact and functional; nothing about the cutover deleted them.
 
 ---
 
@@ -37,24 +65,39 @@ This repository manages a **Home Assistant Lovelace dashboard** deployed to a **
 
 ```
 homeassistant dashboards/
-├── office_v6.yaml              ← LEAD FILE. All YAML edits land here.
-├── office.yaml                 ← Mirror copy. push_clean_v6.py writes both.
+├── AGENTS.md                   ← This file (entry point)
+├── AUDIT.md                    ← 2026-08-10 audit: findings, fixes, V7 measurements
+├── PANEL_V7.md                 ← V7 architecture + room config schema
+│
+├── panel/                      ← V7 card module (deployed to HA www/panel/)
+│   ├── panel-base.js           ← helpers, theme, stylesheet, Section base class
+│   ├── panel-sections.js       ← section catalogue — add new section kinds here
+│   └── panel-core.js           ← custom element + screensaver (entry point)
+├── rooms/                      ← V7 room configs
+│   ├── office.yaml             ← reference room (deployed to /office-v7)
+│   ├── livingroom.yaml         ← scrolling light list variant   (untested)
+│   ├── bedroom.yaml            ← minimal variant, no air section (untested)
+│   └── hallway.yaml            ← whole-home, TSS-1070           (untested)
+│
+├── office_v6.yaml              ← v6 LEAD FILE. All v6 YAML edits land here.
+├── office.yaml                 ← v6 mirror copy. push_clean_v6.py writes both.
 ├── rendering_test.yaml         ← Calibration test pattern (do not edit)
-├── AGENTS.md                   ← This file
 ├── crestron_viewport_guide.md  ← Viewport specs, shadow DOM, calibration
 ├── LOVELACE_REFERENCE.md       ← CSS/typography standards
 ├── status_summary.md           ← Troubleshooting history
 │
-├── scratch/                    ← Active utility scripts
-│   ├── push_clean_v6.py        ← USE THIS to deploy to panel
+├── scratch/
+│   ├── push_clean_v6.py        ← deploy v6
+│   ├── deploy_panel.py         ← deploy V7  (JS + resource + dashboard + config)
 │   └── office_ac_entities.json
 │
-├── Design/                     ← Design system
-│   └── DESIGN.md               ← Colors, typography, component specs
+├── Design/DESIGN.md            ← Colors, typography, component specs
 │
 ├── archive/                    ← Old files (do not edit, do not reference)
+├── bedroom.yaml, livingroom.yaml  ← STALE June drafts, invented entity ids.
+│                                    Superseded by rooms/. Do not use.
 ├── PROGRESS.md                 ← Historical session log (reference only)
-├── PROJECT_STATE.md            ← Project state (may be outdated)
+├── PROJECT_STATE.md            ← Project state
 └── office_snapshots/           ← Version history (reference only)
 ```
 
@@ -72,13 +115,39 @@ F:/Homeassistant/
 
 ## 3. Deploy Workflow (MANDATORY)
 
-**NEVER write your own WebSocket push code.** Always use the existing script.
+**NEVER write your own WebSocket push code.** Always use the existing scripts.
 
-### Step 1: Edit `office_v6.yaml`
+### 3.1 V7 production promotion
+
+The physical Crestron panel's browser is fixed on `/office-panel` — that URL cannot be
+changed from this codebase, since it lives in the Crestron project/panel configuration,
+which this repo has no access to. "Making the panel show V7" therefore means making HA
+serve V7's config at that same URL, which is what `--promote` does:
+
+```powershell
+cd "F:/Homeassistant/homeassistant dashboards/scratch"
+python deploy_panel.py office --promote
+```
+
+This deploys to the room's own dev URL (`/office-v7`) as normal, then mirrors the
+identical config onto every url_path in `PRODUCTION_URL_PATHS` (currently
+`office-panel` and HA's default dashboard, `url_path: None` — the same two endpoints
+`push_clean_v6.py` has always written, per the note in §3.2 below). Both are pushed from
+one script run so they can't drift out of sync with each other.
+
+To add a promotion target for another room once its panel exists, add an entry to
+`PRODUCTION_URL_PATHS` at the top of `deploy_panel.py`.
+
+**Rollback:** re-run `python push_clean_v6.py`. v6's files were never touched by the
+promotion, so this immediately restores it to both endpoints.
+
+### 3.2 v6 workflow
+
+#### Step 1: Edit `office_v6.yaml`
 
 Make changes directly to the file. The push script handles encoding and view ID rotation.
 
-### Step 2: Push via `scratch/push_clean_v6.py`
+#### Step 2: Push via `scratch/push_clean_v6.py`
 
 ```powershell
 cd "F:/Homeassistant/homeassistant dashboards/scratch"
@@ -97,16 +166,18 @@ This script:
 
 **If the panel doesn't reload after push:** Power cycle the Crestron panel to clear WebView RAM cache. JavaScript timers and DOM elements persist in memory until the browser session ends.
 
-### Step 3: Verify with Screenshot
+#### Step 3: Verify with Screenshot
 
 ```powershell
 cd "F:/Homeassistant"
 node take_test_snap.js
 ```
 
-Screenshot saves to `F:/Homeassistant/test_dash_snap.png`.
+Screenshot saves to `F:/Homeassistant/test_dash_snap.png`. Since the 2026-08-10 promotion,
+`/office-panel` (the default target) renders **V7**, not v6 — pass the path explicitly to
+check a specific dashboard: `node take_test_snap.js office-v7`.
 
-### Step 4: Physical Panel Verification
+#### Step 4: Physical Panel Verification
 
 For layout/spacing/font/color verification, request a photo of the physical Crestron panel. Chrome screenshots do NOT match the panel pixel-for-pixel (different GPU rasterizer, font engine, WebView wrapper).
 
@@ -160,21 +231,28 @@ vertical-stack (root, fills 100vh)
 
 The YAML has `kiosk_mode: { kiosk: true, hide_header: true, hide_sidebar: true }` at the top level.
 
-### 6.2 JavaScript Template Compatibility
+### 6.2 JavaScript Compatibility
 
-The Crestron WebView (Chromium v87+) throws syntax errors on modern JS inside `[[[ ]]]` button-card templates:
+The Crestron WebView is **Chromium 87** (Android 8.1). The real constraint is narrow:
 
 ```javascript
-// ✅ GOOD — explicit ES5 null checks
-(states['x'] ? states['x'].state : 'off')
-(s && s.attributes && s.attributes.brightness) ? s.attributes.brightness : 0
-
-// ❌ BAD — optional chaining / nullish coalescing
+// ❌ BAD — optional chaining / nullish coalescing postdate Chromium 87
 states['x']?.state ?? 'off'
 s.attributes?.brightness ?? 0
+
+// ✅ GOOD — explicit null checks
+(states['x'] ? states['x'].state : 'off')
+(s && s.attributes && s.attributes.brightness) ? s.attributes.brightness : 0
 ```
 
-**Also avoid:** `const`/`let` in some contexts, `async/await` in templates, arrow functions in inline handlers. Use `var`, `function()`, and plain callbacks.
+**Actually unsupported:** `?.`, `??`, class private fields (`#x`).
+
+**Supported and used throughout:** `const`/`let`, arrow functions, template literals,
+classes, ES modules, `Promise`, `fetch`, `MutationObserver`, `adoptedStyleSheets`.
+
+> Earlier revisions of this file mandated "ES5 only — no `const`/`let`/arrow/template
+> literals". That was folklore: `office_v6.yaml` uses all of them and always worked.
+> See `AUDIT.md` §A4. Do not reintroduce the blanket rule.
 
 ### 6.3 Touch Event Handling
 
@@ -322,9 +400,17 @@ Credentials are in `F:/Homeassistant/secrets.json`:
 
 - Push script uses: `HA_IP`, `HA_TOKEN`
 - Screenshot scripts use: `HA_IP`, `PANEL_USER`, `PANEL_PASS`
-- Media bar uses: `PLEX_TOKEN` (hardcoded in YAML as `YOUR_PLEX_TOKEN`)
+- Media bar uses **no stored token**. The Plex token and host are parsed at runtime from
+  the media player's `entity_picture` attribute, which HA already delivers over the
+  authenticated websocket. Rotating the token in Plex needs no dashboard edit.
 
 Never hardcode credentials. The push script reads `secrets.json` automatically.
+
+> A previous revision of this file claimed the Plex token was stored as the placeholder
+> `YOUR_PLEX_TOKEN`. It was not — a live token was committed to git and pushed to the
+> public remote (commit `a01fdcd`). Removed 2026-08-10; see `AUDIT.md` §A2. If you ever
+> need a credential in a template, derive it at runtime from an HA attribute or read it
+> from `secrets.json` in the push script. Never paste one into YAML.
 
 ---
 
@@ -332,7 +418,8 @@ Never hardcode credentials. The push script reads `secrets.json` automatically.
 
 | Anti-Pattern | Correct Approach |
 |---|---|
-| Writing new WebSocket push code | Use `scratch/push_clean_v6.py` — check `scratch/` first |
+| "Fixing" the office/bedroom HVAC power sensor to the room's own `_input_power` | **Leave it.** `sensor.air_conditioner_living_room_input_power` is correct on every room panel — multi-split system, the LR head reports whole-system draw (728 W vs 11 W). Confirmed by the owner 2026-08-10. See `AUDIT.md` §A1b. |
+| Writing new WebSocket push code | Use `scratch/push_clean_v6.py` for **v6**, `scratch/deploy_panel.py` for **V7** — check `scratch/` first |
 | Writing new screenshot code | Use `take_snap.js` or `take_test_snap.js` — check root `F:/Homeassistant/` first |
 | Solving a problem from scratch | Check existing code and docs first — the solution likely already exists |
 | Editing `office.yaml` directly | Edit `office_v6.yaml` (lead file) |
@@ -354,17 +441,22 @@ Never hardcode credentials. The push script reads `secrets.json` automatically.
 ## 9. Quick Reference Commands
 
 ```powershell
-# Push dashboard to panel
+# --- V7 ---
+cd "F:/Homeassistant/homeassistant dashboards/scratch"
+python deploy_panel.py office          # one room
+python deploy_panel.py --all           # every room in rooms/
+python deploy_panel.py office --js-only  # modules only, leave configs alone
+
+cd "F:/Homeassistant"
+node take_test_snap.js office-v7        # screenshot any dashboard by path
+
+# --- v6 ---
 cd "F:/Homeassistant/homeassistant dashboards/scratch"
 python push_clean_v6.py
 
-# Take production screenshot
 cd "F:/Homeassistant"
-node take_snap.js
-
-# Take test dashboard screenshot
-cd "F:/Homeassistant"
-node take_test_snap.js
+node take_snap.js                       # production
+node take_test_snap.js                  # defaults to office-panel
 
 # Check git status
 cd "F:/Homeassistant/homeassistant dashboards"

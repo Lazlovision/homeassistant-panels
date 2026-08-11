@@ -1,0 +1,680 @@
+/**
+ * room-panel-card — V7 Crestron room panel
+ * ============================================================================
+ * A single custom element that owns the entire panel viewport. It builds its
+ * DOM exactly once and thereafter mutates text nodes and CSS custom properties
+ * in place. There is no innerHTML churn, no MutationObserver, no recursive
+ * shadow-DOM traversal, and no per-render <style> injection.
+ *
+ * Why that matters here (see AUDIT.md §A3): the v6 dashboard re-executed
+ * ~1,120 lines of template JS on every sensor tick, and each execution
+ * scheduled ~14 whole-document deep shadow-DOM walks. That starved the main
+ * thread, which is what made the panel freeze on touch and wake slowly.
+ *
+ * Module layout:
+ *   panel-base.js      helpers, theme, stylesheet, Section base class
+ *   panel-sections.js  the section catalogue (the extension point)
+ *   panel-core.js      this file — the custom element and the screensaver
+ * ============================================================================
+ */
+
+import {
+  VERSION, h, icon, tappable, setText, setStyle, stateOf, attrOf,
+  weatherIcon, weatherLabel,
+  THEMES, ACCENT, CSS, injectGlobalCSS, tryConstructSheet
+} from './panel-base.js';
+import { SECTIONS } from './panel-sections.js';
+
+/* ==========================================================================
+ * The card
+ * ========================================================================== */
+
+class RoomPanelCard extends HTMLElement {
+  constructor() {
+    super();
+    this._sections = [];
+    this._watched = [];
+    this._prev = {};
+    this._raf = 0;
+    this._built = false;
+    this._isNight = null;
+    this._hass = null;
+    this._saver = null;
+  }
+
+  /* ---- HA card contract ---- */
+
+  setConfig(config) {
+    if (!config) throw new Error('room-panel-card: missing config');
+    if (!config.sections) throw new Error('room-panel-card: config.sections is required');
+    this._config = config;
+    if (this._built) {
+      // Live config edits. Only happens in the HA card editor.
+      this._built = false;
+      this._destroySections();
+      this._sections = [];
+      this._prev = {};
+      if (this._saver) this._saver.destroy();
+      this._saver = null;
+      if (this.shadowRoot) this.shadowRoot.innerHTML = '';
+      this._build();
+    }
+  }
+
+  getCardSize() {
+    return 12;
+  }
+
+  /**
+   * HA replaces the whole hass object on every state change anywhere in the
+   * house, so this setter is hot. The identity diff below is the entire cost
+   * of an unrelated change: a handful of !== comparisons, no rAF scheduled, no
+   * work queued.
+   */
+  set hass(hass) {
+    this._hass = hass;
+    if (!hass) return;
+    if (!this._built) this._build();
+
+    const states = hass.states;
+    let dirty = false;
+
+    for (let i = 0; i < this._watched.length; i++) {
+      const id = this._watched[i];
+      if (this._prev[id] !== states[id]) {
+        dirty = true;
+        break;
+      }
+    }
+    if (!dirty && this._computeNight(states) !== this._isNight) dirty = true;
+    if (!dirty || this._raf) return;
+
+    this._raf = requestAnimationFrame(() => {
+      this._raf = 0;
+      this._flush();
+    });
+  }
+
+  get hass() {
+    return this._hass;
+  }
+
+  get states() {
+    return this._hass ? this._hass.states : {};
+  }
+
+  connectedCallback() {
+    if (this._config && !this._built) this._build();
+  }
+
+  disconnectedCallback() {
+    if (this._raf) cancelAnimationFrame(this._raf);
+    this._raf = 0;
+    if (this._saver) this._saver.destroy();
+    this._destroySections();
+  }
+
+  _destroySections() {
+    for (let i = 0; i < this._sections.length; i++) {
+      try {
+        this._sections[i].destroy();
+      } catch (err) {
+        console.error('room-panel-card: section destroy failed', err);
+      }
+    }
+  }
+
+  /* ---- build ---- */
+
+  _build() {
+    if (this._built || !this._config) return;
+    this._built = true;
+
+    injectGlobalCSS();
+
+    const root = this.shadowRoot || this.attachShadow({ mode: 'open' });
+    const sheet = tryConstructSheet(CSS);
+    if (sheet && 'adoptedStyleSheets' in root) {
+      root.adoptedStyleSheets = [sheet];
+    } else {
+      root.appendChild(h('style', { text: CSS }));
+    }
+
+    const regions = {
+      header: h('div', { id: 'region-header', class: 'region' }),
+      left: h('div', { id: 'region-left', class: 'region' }),
+      right: h('div', { id: 'region-right', class: 'region' }),
+      dock: h('div', { id: 'region-dock', class: 'region' })
+    };
+    const body = h('div', { id: 'body' }, [regions.left, regions.right]);
+    const shell = h('div', { id: 'shell' }, [regions.header, body, regions.dock]);
+    root.appendChild(shell);
+    this._shell = shell;
+
+    // Instantiate sections region by region.
+    const cfgSections = this._config.sections;
+    for (const name in regions) {
+      const spec = cfgSections[name];
+      if (!spec) continue;
+      const list = Array.isArray(spec) ? spec : [spec];
+      for (let i = 0; i < list.length; i++) {
+        const sec = this._makeSection(list[i]);
+        if (!sec) continue;
+        let el;
+        try {
+          el = sec.build();
+        } catch (err) {
+          console.error('room-panel-card: section build failed', list[i].kind, err);
+          continue;
+        }
+        el.classList.add('section');
+        if (list[i].grow) el.style.flex = list[i].grow + ' 1 0';
+        sec.el = el;
+        regions[name].appendChild(el);
+        this._sections.push(sec);
+      }
+    }
+
+    // Union of every watched entity, plus sun.sun when theming automatically.
+    const seen = {};
+    for (let i = 0; i < this._sections.length; i++) {
+      const w = this._sections[i].watches() || [];
+      for (let j = 0; j < w.length; j++) if (w[j]) seen[w[j]] = 1;
+    }
+    if (this._themeMode() === 'auto') seen['sun.sun'] = 1;
+    this._watched = Object.keys(seen);
+
+    // Sheet and screensaver live in the same shadow root as everything else.
+    this._buildSheet(root);
+    const saverCfg = this._config.screensaver;
+    if (!saverCfg || saverCfg.idle !== 0) {
+      this._saver = new Screensaver(this, saverCfg || {});
+      root.appendChild(this._saver.build());
+      this._saver.start();
+    }
+
+    this._applyTheme(this._computeNight(this.states), true);
+    this._flush(true);
+  }
+
+  _makeSection(cfg) {
+    if (!cfg || !cfg.kind) return null;
+    const Cls = SECTIONS[cfg.kind];
+    if (!Cls) {
+      console.warn('room-panel-card: unknown section kind "' + cfg.kind + '"');
+      return null;
+    }
+    return new Cls(this, cfg);
+  }
+
+  /* ---- update ---- */
+
+  _flush(force) {
+    const states = this.states;
+
+    // While the screensaver is up the panel underneath does no work at all —
+    // only the saver's own readouts refresh. This is what makes wake instant:
+    // there is never a backlog of section updates to catch up on, and nothing
+    // competes with the dismiss gesture for the main thread. On dismiss,
+    // Screensaver.hide() calls _flush(true) once and every section resyncs in a
+    // single frame.
+    if (this._saver && this._saver.visible && !force) {
+      this._saver.render();
+      this._snapshot(states);
+      return;
+    }
+
+    const night = this._computeNight(states);
+    if (night !== this._isNight) this._applyTheme(night);
+
+    for (let i = 0; i < this._sections.length; i++) {
+      const sec = this._sections[i];
+      if (!force && !this._sectionDirty(sec, states)) continue;
+      try {
+        sec.update(states);
+      } catch (err) {
+        console.error('room-panel-card: section update failed', sec.config.kind, err);
+      }
+    }
+
+    this._snapshot(states);
+  }
+
+  /** Snapshot after updating, so the next diff compares against what we drew. */
+  _snapshot(states) {
+    for (let i = 0; i < this._watched.length; i++) {
+      const id = this._watched[i];
+      this._prev[id] = states[id];
+    }
+  }
+
+  _sectionDirty(sec, states) {
+    const w = sec.watches() || [];
+    for (let i = 0; i < w.length; i++) {
+      if (this._prev[w[i]] !== states[w[i]]) return true;
+    }
+    return false;
+  }
+
+  /* ---- theme ---- */
+
+  _themeMode() {
+    return this._config && this._config.theme ? this._config.theme : 'auto';
+  }
+
+  _computeNight(states) {
+    const mode = this._themeMode();
+    if (mode === 'dark') return true;
+    if (mode === 'light') return false;
+    const sun = states ? states['sun.sun'] : null;
+    return sun ? sun.state === 'below_horizon' : false;
+  }
+
+  /** A palette flip is a batch of custom-property writes. Nothing re-renders. */
+  _applyTheme(isNight, initial) {
+    this._isNight = isNight;
+    const tokens = THEMES[isNight ? 'dark' : 'light'];
+    for (const key in tokens) this.style.setProperty(key, tokens[key]);
+    if (initial) return;
+    for (let i = 0; i < this._sections.length; i++) {
+      try {
+        this._sections[i].themeChanged(isNight);
+      } catch (err) {
+        console.error('room-panel-card: themeChanged failed', err);
+      }
+    }
+  }
+
+  get isNight() {
+    return this._isNight;
+  }
+
+  /* ---- services ---- */
+
+  callService(domain, service, data) {
+    const hass = this._hass;
+    if (!hass || !hass.callService) return Promise.resolve();
+    if (this._saver) this._saver.poke();
+    return hass.callService(domain, service, data).catch((err) => {
+      console.error('room-panel-card: callService failed', domain, service, err);
+    });
+  }
+
+  /** Fire HA's own more-info dialog for an entity. */
+  moreInfo(entityId) {
+    this.dispatchEvent(
+      new CustomEvent('hass-more-info', {
+        detail: { entityId: entityId },
+        bubbles: true,
+        composed: true
+      })
+    );
+  }
+
+  /* ---- sheet ---- */
+
+  _buildSheet(root) {
+    const panel = h('div', { id: 'sheet-panel' });
+    const overlay = h('div', { id: 'sheet', hidden: '' }, [panel]);
+    overlay.addEventListener('pointerdown', (ev) => {
+      if (ev.target === overlay) this.closeSheet();
+    });
+    this._sheet = overlay;
+    this._sheetPanel = panel;
+    root.appendChild(overlay);
+  }
+
+  /**
+   * Show a modal. `body` is a DOM node built by the caller; the sheet reuses
+   * one container element rather than constructing an overlay per open.
+   */
+  openSheet(title, iconName, body) {
+    const panel = this._sheetPanel;
+    while (panel.firstChild) panel.removeChild(panel.firstChild);
+
+    const close = h('div', {
+      style: {
+        width: 'calc(48 * var(--u))',
+        height: 'calc(48 * var(--u))',
+        'border-radius': '50%',
+        background: 'var(--card-2)',
+        display: 'flex',
+        'align-items': 'center',
+        'justify-content': 'center',
+        'font-size': 'calc(22 * var(--u))',
+        'font-weight': '800',
+        color: 'var(--text-2)'
+      },
+      text: '✕'
+    });
+    tappable(close, () => this.closeSheet());
+
+    const head = h(
+      'div',
+      { style: { display: 'flex', 'align-items': 'center', 'justify-content': 'space-between' } },
+      [
+        h('div', { style: { display: 'flex', 'align-items': 'center', gap: 'calc(14 * var(--u))' } }, [
+          iconName ? icon(iconName, 'calc(34 * var(--u))', ACCENT.primary) : null,
+          h('div', { style: { 'font-size': 'calc(26 * var(--u))', 'font-weight': '800' }, text: title })
+        ]),
+        close
+      ]
+    );
+
+    panel.appendChild(head);
+    if (body) panel.appendChild(body);
+
+    // Build marker. With four aggressively-caching panels, "is this one running
+    // the current code?" needs to be answerable without a laptop: open any
+    // sheet and read it. Long-press the room name to force a hard reload.
+    panel.appendChild(
+      h('div', {
+        style: {
+          'font-size': 'calc(12 * var(--u))',
+          'font-weight': '700',
+          'letter-spacing': '0.08em',
+          color: 'var(--text-3)',
+          'text-align': 'right',
+          opacity: '0.5',
+          'margin-top': 'calc(4 * var(--u))'
+        },
+        text: 'room-panel-card v' + VERSION + ' · build ' + buildTag()
+      })
+    );
+
+    this._sheet.hidden = false;
+    // Next frame, so the opacity transition has a starting value to animate from.
+    requestAnimationFrame(() => this._sheet.classList.add('shown'));
+    if (this._saver) this._saver.suspend();
+  }
+
+  closeSheet() {
+    if (!this._sheet || this._sheet.hidden) return;
+    this._sheet.classList.remove('shown');
+    setTimeout(() => {
+      this._sheet.hidden = true;
+      while (this._sheetPanel.firstChild) this._sheetPanel.removeChild(this._sheetPanel.firstChild);
+    }, 220);
+    if (this._saver) this._saver.resume();
+  }
+
+  get sheetOpen() {
+    return this._sheet && !this._sheet.hidden;
+  }
+
+  /** Re-read live state into an open sheet after a service call. */
+  refreshSheet(rebuild) {
+    if (this.sheetOpen && typeof rebuild === 'function') rebuild();
+  }
+}
+
+/**
+ * The `?v=` cache-bust this module was actually fetched with — i.e. which build
+ * this panel is really running, as opposed to which build is on the server.
+ * Falls back to '?' on browsers without import.meta.url.
+ */
+function buildTag() {
+  try {
+    const m = String(import.meta.url).match(/[?&]v=(\d+)/);
+    return m ? m[1] : 'dev';
+  } catch (e) {
+    return '?';
+  }
+}
+
+/* ==========================================================================
+ * Screensaver
+ * ==========================================================================
+ * Every failure mode from v6 is addressed structurally rather than by guard:
+ *
+ *  Freezes while up       No observers or DOM walks run behind it, and section
+ *                         updates are suspended entirely while it is visible.
+ *  Slow wake              Dismiss is one attribute write plus one rAF resync.
+ *                         No settle delay, no viewport re-pinning.
+ *  Taps not registering   Listeners bind directly to the overlay, which lives
+ *                         in our shadow root and has no backdrop-filter.
+ *  Self-dismissing        Never listens for 'click'. Chromium WebView emits
+ *                         synthetic clicks when text nodes change, and the
+ *                         ticking clock used to dismiss it.
+ *  Ignored real touches   Never filters on event.isTrusted; Crestron's wrapper
+ *                         reports physical touches as untrusted.
+ */
+class Screensaver {
+  constructor(panel, cfg) {
+    this.panel = panel;
+    this.cfg = cfg;
+    this.idleMs = (cfg.idle === undefined ? 180 : cfg.idle) * 1000;
+    this.visible = false;
+    this.suspended = false;
+    this._idleTimer = null;
+    this._tick = null;
+    this._shownAt = 0;
+    this._els = {};
+  }
+
+  build() {
+    // Centred stack rather than a left/right split.
+    //
+    // The split wasted the top and bottom thirds of the canvas and forced the
+    // readouts into a narrow column, which capped how large they could be. This
+    // is a screen read from across a room, so everything here is sized for
+    // ~3m legibility first: the clock is 240u (was 140u) and the readouts are
+    // 76u (was 44u) with 20u labels (was 12u).
+    const clockVal = h('span', { id: 'saver-clock' });
+    const clockAm = h('span', { id: 'saver-ampm' });
+    const time = h('div', { id: 'saver-time' }, [clockVal, clockAm]);
+    const date = h('div', { id: 'saver-date' });
+
+    const mk = (labelText, iconName, tone) => {
+      const val = h('div', { class: 'saver-val', style: { color: tone.bright } });
+      const lbl = h('div', { class: 'saver-lbl', text: labelText, style: { color: tone.dim } });
+      const ic = iconName ? icon(iconName, 'calc(30 * var(--u))', tone.dim) : null;
+      const labelRow = h('div', { class: 'saver-lblrow' }, [ic, lbl]);
+      const cell = h('div', { class: 'saver-cell' }, [val, labelRow]);
+      return { cell: cell, val: val, lbl: lbl, ic: ic };
+    };
+
+    const white = { bright: 'rgba(255,255,255,0.52)', dim: 'rgba(255,255,255,0.26)' };
+    const cyan = { bright: 'rgba(100,211,255,0.42)', dim: 'rgba(100,211,255,0.24)' };
+
+    const cur = mk('ROOM', 'mdi:thermometer', white);
+    const tgt = mk('TARGET', 'mdi:target', cyan);
+    const out = mk('OUTSIDE', 'mdi:weather-partly-cloudy', white);
+
+    const stats = h('div', { id: 'saver-stats' }, [
+      cur.cell,
+      h('div', { class: 'saver-div' }),
+      tgt.cell,
+      h('div', { class: 'saver-div' }),
+      out.cell
+    ]);
+
+    const stack = [time, date, stats];
+    // Which panel am I looking at? Useful once there are four of them.
+    if (this.cfg.name) {
+      stack.push(h('div', { id: 'saver-room', text: this.cfg.name }));
+    }
+
+    // Wrapper exists purely so the anti-burn-in drift has a single node to
+    // transform. Transform only — no layout, no paint of the text itself.
+    const inner = h('div', { id: 'saver-inner' }, stack);
+
+    this._els = {
+      clock: clockVal, ampm: clockAm, date: date,
+      cur: cur, tgt: tgt, out: out, inner: inner
+    };
+
+    const overlay = h('div', { id: 'saver', hidden: '' }, [inner]);
+
+    // pointerdown for first-frame dismissal; touchend/mouseup as the fallback
+    // path on WebViews without pointer events. Never 'click'.
+    const dismiss = (ev) => {
+      if (ev) ev.stopPropagation();
+      this.hide();
+    };
+    overlay.addEventListener('pointerdown', dismiss);
+    overlay.addEventListener('touchend', dismiss, { passive: true });
+    overlay.addEventListener('mouseup', dismiss);
+
+    this.overlay = overlay;
+    return overlay;
+  }
+
+  start() {
+    const root = this.panel.shadowRoot;
+    const reset = () => this.poke();
+    root.addEventListener('pointerdown', reset, { passive: true });
+    root.addEventListener('touchstart', reset, { passive: true });
+    this.poke();
+  }
+
+  /** Reset the idle countdown. */
+  poke() {
+    if (this.visible || this.suspended) return;
+    if (this._idleTimer) clearTimeout(this._idleTimer);
+    if (this.idleMs <= 0) return;
+    this._idleTimer = setTimeout(() => this.show(), this.idleMs);
+  }
+
+  suspend() {
+    this.suspended = true;
+    if (this._idleTimer) clearTimeout(this._idleTimer);
+    this._idleTimer = null;
+  }
+
+  resume() {
+    this.suspended = false;
+    this.poke();
+  }
+
+  show() {
+    if (this.visible || this.suspended || this.panel.sheetOpen) return;
+    this.visible = true;
+    this._shownAt = Date.now();
+    this.render();
+    this.overlay.hidden = false;
+    requestAnimationFrame(() => this.overlay.classList.add('shown'));
+
+    // One interval, aligned to the next minute boundary: it fires 60 times an
+    // hour instead of 120, and the displayed minute is never stale.
+    this._tick = setTimeout(() => {
+      this.render();
+      this._tick = setInterval(() => this.render(), 60000);
+    }, 60000 - (Date.now() % 60000) + 50);
+  }
+
+  hide() {
+    if (!this.visible) return;
+    // Short guard only — it exists to swallow the pointerdown still in flight
+    // when the saver appears under a finger. v6 needed 1500ms because it was
+    // also filtering synthetic clicks we no longer listen for.
+    if (Date.now() - this._shownAt < 300) return;
+
+    this.visible = false;
+    this.overlay.classList.remove('shown');
+    this._stopTick();
+    setTimeout(() => {
+      if (!this.visible) this.overlay.hidden = true;
+    }, 500);
+
+    // Resync every section from current state in a single frame. No layout
+    // walk, no settle delay — this is the whole wake path.
+    requestAnimationFrame(() => this.panel._flush(true));
+    this.poke();
+  }
+
+  _stopTick() {
+    if (this._tick) {
+      // Timeout and interval ids share a namespace, so clearing both is safe.
+      clearTimeout(this._tick);
+      clearInterval(this._tick);
+      this._tick = null;
+    }
+  }
+
+  render() {
+    const states = this.panel.states;
+    const now = new Date();
+    const DAYS = ['SUNDAY', 'MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY'];
+    const MONTHS = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
+
+    let hrs = now.getHours();
+    const mins = now.getMinutes();
+    const ampm = hrs >= 12 ? 'PM' : 'AM';
+    hrs = hrs % 12;
+    if (hrs === 0) hrs = 12;
+
+    const e = this._els;
+    setText(e.clock, hrs + ':' + (mins < 10 ? '0' : '') + mins);
+    setText(e.ampm, ampm);
+    setText(e.date, DAYS[now.getDay()] + ', ' + MONTHS[now.getMonth()] + ' ' + now.getDate());
+
+    const climate = this.cfg.climate;
+    const cur = attrOf(states, climate, 'current_temperature', null);
+    const tgt = attrOf(states, climate, 'temperature', null);
+    setText(e.cur.val, cur === null ? '--°' : Number(cur).toFixed(1) + '°');
+    setText(e.tgt.val, tgt === null ? '--°' : Number(tgt).toFixed(1) + '°');
+
+    const wId = this.cfg.weather;
+    const wState = stateOf(states, wId, null);
+    const wTemp = attrOf(states, wId, 'temperature', null);
+    setText(e.out.val, wTemp === null ? '--°' : Math.round(wTemp) + '°');
+    // Condition sits in the label row beside its icon. It used to be
+    // concatenated onto the temperature and upper-cased, rendering the
+    // undelimited slugs as "19°C PARTLYCLOUDY".
+    const cond = weatherLabel(wState);
+    setText(e.out.lbl, cond ? 'OUTSIDE · ' + cond.toUpperCase() : 'OUTSIDE');
+    if (wState && e.out.ic) e.out.ic.setAttribute('icon', weatherIcon(wState));
+
+    this._drift();
+  }
+
+  /**
+   * Anti-burn-in drift.
+   *
+   * A wall panel sits on the same static frame for hours, and LCDs do develop
+   * image persistence. Nudging the whole layer along a slow path avoids that.
+   *
+   * Costs one style write per minute, piggybacking on the clock tick that
+   * already runs — no extra timer. It animates `transform` only, so it is
+   * composited: no layout, no repaint of the text.
+   */
+  _drift() {
+    const el = this._els.inner;
+    if (!el) return;
+    // Two incommensurate periods so the path does not visibly repeat.
+    const t = Date.now() / 60000;
+    const x = Math.sin(t / 7) * 16;
+    const y = Math.cos(t / 11) * 11;
+    setStyle(el, 'transform', 'translate3d(' + x.toFixed(1) + 'px, ' + y.toFixed(1) + 'px, 0)');
+  }
+
+  destroy() {
+    this._stopTick();
+    if (this._idleTimer) clearTimeout(this._idleTimer);
+    this._idleTimer = null;
+  }
+}
+
+/* ==========================================================================
+ * Registration
+ * ========================================================================== */
+
+if (!customElements.get('room-panel-card')) {
+  customElements.define('room-panel-card', RoomPanelCard);
+}
+
+window.customCards = window.customCards || [];
+window.customCards.push({
+  type: 'room-panel-card',
+  name: 'Room Panel Card',
+  description: 'Full-viewport Crestron room panel (V7)'
+});
+
+console.info(
+  '%c ROOM-PANEL-CARD %c ' + VERSION + ' ',
+  'background:#00B0DF;color:#fff;font-weight:700;border-radius:3px 0 0 3px',
+  'background:#333;color:#fff;border-radius:0 3px 3px 0'
+);
+
+export { RoomPanelCard, Screensaver, VERSION };

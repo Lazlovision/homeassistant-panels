@@ -1,0 +1,163 @@
+# ============================================================================
+# Office panel — V7 (room-panel-card)
+# Target: Crestron TSS-770, 1280x800  ·  Deploy: python scratch/deploy_panel.py office
+#
+# This is the reference room. Every other room in rooms/ is this file with
+# sections added or removed — no JavaScript changes required.
+# ============================================================================
+kiosk_mode:
+  kiosk: true
+  hide_header: true
+  hide_sidebar: true
+
+title: Office V7
+path: office-v7
+
+views:
+- title: Office
+  path: office-v7
+  type: panel
+  badges: []
+  cards:
+  - type: custom:room-panel-card
+    # auto = follow sun.sun. Also accepts 'dark' or 'light' to pin it.
+    theme: auto
+
+    screensaver:
+      idle: 180                # seconds of inactivity; 0 disables entirely
+      name: Office             # shown dimly under the date — which panel is this
+      climate: climate.air_conditioner_office_climate
+      weather: weather.forecast_home
+
+    sections:
+      # ---- header: identity left, status pills right ----
+      header:
+      - kind: header
+        name: Office
+        clock: true
+
+      - kind: weather
+        entity: weather.forecast_home
+        outside: sensor.air_conditioner_office_outside_air_temp
+
+      # The office Blueair only reports PM2.5 — sensor.office_air_purifier_pm_1
+      # and _pm_10 do not exist in HA. v6 silently fell back to the LIVING ROOM
+      # sensors here and displayed another room's air quality (AUDIT.md §A1).
+      - kind: air
+        name: Office Air Purifier
+        fan: fan.office_air_purifier_fan
+        pm25: sensor.office_air_purifier_pm_2_5
+        particles: [pm25]
+        filter: sensor.office_air_purifier_filter_life
+        led: light.office_air_purifier_led_light
+        lock: switch.office_air_purifier_child_lock
+
+      # ---- left column ----
+      left:
+      - kind: scenes
+        items:
+        - name: DAY
+          icon: mdi:weather-sunny
+          # `match` drives the active-state highlight. v6's scene buttons looked
+          # identical whether or not the scene was running.
+          match:
+          - entity: light.office_main_lights
+            state: 'on'
+          - entity: light.nanoleaf_light_panels_51_c8_ca_2
+            state: 'off'
+          actions:
+          - service: light.turn_on
+            data: { entity_id: light.office_main_lights }
+          - service: light.turn_off
+            data: { entity_id: light.nanoleaf_light_panels_51_c8_ca_2 }
+          - service: climate.set_temperature
+            data:
+              entity_id: climate.air_conditioner_office_climate
+              hvac_mode: cool
+              temperature: 21.5
+
+        - name: NIGHT
+          icon: mdi:theme-light-dark
+          match:
+          - entity: light.nanoleaf_light_panels_51_c8_ca_2
+            state: 'on'
+          - entity: light.office_main_lights
+            state: 'off'
+          actions:
+          - service: light.turn_on
+            data: { entity_id: light.nanoleaf_light_panels_51_c8_ca_2 }
+          - service: light.turn_off
+            data: { entity_id: light.office_main_lights }
+          - service: climate.set_temperature
+            data:
+              entity_id: climate.air_conditioner_office_climate
+              temperature: 21.5
+
+        - name: SLEEP
+          icon: mdi:moon-waning-crescent
+          match:
+          - entity: light.office_main_lights
+            state: 'off'
+          - entity: light.nanoleaf_light_panels_51_c8_ca_2
+            state: 'off'
+          actions:
+          - service: light.turn_off
+            data: { entity_id: light.office_main_lights }
+          - service: light.turn_off
+            data: { entity_id: light.nanoleaf_light_panels_51_c8_ca_2 }
+          - service: climate.set_temperature
+            data:
+              entity_id: climate.air_conditioner_office_climate
+              temperature: 22.5
+
+      # scroll: false -> the two fixtures stretch to fill the column. v6 left
+      # roughly 200px of dead space here.
+      - kind: lights
+        scroll: false
+        grow: 1
+        items:
+        - entity: light.office_main_lights
+          name: Ceiling
+          icon: mdi:ceiling-light
+        - entity: light.nanoleaf_light_panels_51_c8_ca_2
+          name: Nanoleaf
+          icon: mdi:triangle-outline
+          accent: '#30D158'
+          color: true          # adds a palette button -> HA's more-info dialog
+
+      # ---- right column ----
+      right:
+      - kind: climate
+        name: Office AC
+        grow: 1
+        entity: climate.air_conditioner_office_climate
+        # Outdoor temp intentionally NOT set here — it is already in the header
+        # weather pill, and showing it twice was pure duplication.
+        vane: select.air_conditioner_office_vertical_vane
+        night_mode: switch.air_conditioner_office_night_mode
+        # Sheet-only values. Neither is glanceable enough to earn space on the
+        # main card:
+        #   power — INTENTIONAL that this is the living room sensor. Multi-split
+        #     system; the LR head reports whole-system compressor draw while the
+        #     office and bedroom heads barely register (728 W vs 11 W). Confirmed
+        #     with the owner 2026-08-10; do not "correct" it. (AUDIT.md §A1b)
+        #   isee — Mitsubishi's infrared room-scan feature that steers airflow to
+        #     hot/cold spots. NOT an occupancy sensor. HA exposes it read-only
+        #     (binary_sensor, no switch), so it shows as status, not a toggle.
+        power: sensor.air_conditioner_living_room_input_power
+        isee: binary_sensor.air_conditioner_office_i_see_sensor
+        min: 16
+        max: 30
+        step: 0.5
+
+      # ---- dock ----
+      dock:
+      - kind: media
+        entities:
+        - media_player.the_moon
+        - media_player.living_room_speaker
+        hide_when_idle: false   # office keeps the bar; set true to reclaim 80px
+        # This Plex client leaves media_title empty, so ask the Plex server for
+        # the real title. Token is read from entity_picture at runtime, never
+        # stored here — see AUDIT.md §A2.
+        enrich: plex
