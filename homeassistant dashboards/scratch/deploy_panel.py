@@ -23,7 +23,7 @@ import argparse
 import asyncio
 import json
 import os
-import shutil
+import re
 import sys
 import time
 
@@ -68,8 +68,26 @@ def load_secrets():
     }
 
 
-def copy_panel_js():
-    """Copy panel/*.js -> <ha_config>/www/panel/. Returns the list of files."""
+# Matches a relative ES import/export specifier, e.g. from './panel-base.js'
+_REL_SPEC = re.compile(r"""(from\s+|import\s+)(['"])(\./[A-Za-z0-9_\-.]+\.js)(?:\?v=\d+)?\2""")
+
+
+def copy_panel_js(version):
+    """
+    Copy panel/*.js -> <ha_config>/www/panel/, stamping the cache-bust version
+    onto every relative import as we go.
+
+    Versioning only the entry module is not enough and fails in a genuinely
+    nasty way. The Lovelace resource URL carries ?v=, so panel-core.js refetches
+    on deploy — but its `import './panel-base.js'` has no query, so the browser
+    serves that from cache. A NEW core then links against an OLD base, and the
+    moment the new core imports a symbol the old base does not export, the whole
+    module graph fails to link: the custom element never registers and HA renders
+    "Configuration error" with no visible clue why.
+
+    Cold-cache testing never reproduces it, which is exactly what makes it worth
+    the rewrite. Stamping every specifier means the graph always busts together.
+    """
     dest = os.path.join(HA_CONFIG, 'www', 'panel')
     if not os.path.isdir(os.path.join(HA_CONFIG, 'www')):
         print(f'ERROR: HA www folder not found at {HA_CONFIG}\\www')
@@ -78,17 +96,55 @@ def copy_panel_js():
     os.makedirs(dest, exist_ok=True)
 
     copied = []
+    rewrites = 0
     for name in sorted(os.listdir(PANEL_SRC)):
         if not name.endswith('.js'):
             continue
-        shutil.copy2(os.path.join(PANEL_SRC, name), os.path.join(dest, name))
+        with open(os.path.join(PANEL_SRC, name), 'r', encoding='utf-8') as f:
+            src = f.read()
+
+        def _stamp(m):
+            nonlocal rewrites
+            rewrites += 1
+            return f'{m.group(1)}{m.group(2)}{m.group(3)}?v={version}{m.group(2)}'
+
+        out = _REL_SPEC.sub(_stamp, src)
+        with open(os.path.join(dest, name), 'w', encoding='utf-8', newline='') as f:
+            f.write(out)
         copied.append(name)
 
     if not copied:
         print(f'ERROR: no .js files found in {PANEL_SRC}')
         sys.exit(1)
     print(f'Copied {len(copied)} module(s) to {dest}: ' + ', '.join(copied))
+    print(f'Stamped {rewrites} relative import(s) with ?v={version}')
     return copied
+
+
+def verify_graph(version):
+    """
+    Re-read what we just wrote and assert every relative import carries the
+    current version. Cheap insurance against shipping a half-versioned graph,
+    which fails only on warm caches and is invisible in testing.
+    """
+    dest = os.path.join(HA_CONFIG, 'www', 'panel')
+    stale = []
+    for name in sorted(os.listdir(dest)):
+        if not name.endswith('.js'):
+            continue
+        with open(os.path.join(dest, name), 'r', encoding='utf-8') as f:
+            body = f.read()
+        for m in re.finditer(r"""(?:from|import)\s+['"](\./[^'"]+)['"]""", body):
+            spec = m.group(1)
+            if f'?v={version}' not in spec:
+                stale.append(f'{name} -> {spec}')
+    if stale:
+        print('ERROR: deployed modules contain unversioned relative imports:')
+        for s in stale:
+            print('   ' + s)
+        print('       A warm-cache browser would mix builds and fail to link.')
+        sys.exit(1)
+    print(f'Verified: every relative import carries ?v={version}')
 
 
 def load_room(room):
@@ -230,13 +286,18 @@ async def promote(ha, room, config, title):
 
 
 async def main(rooms, js_only, do_promote):
-    copy_panel_js()
-    # Version the resource by newest module mtime, so an unchanged deploy is a
-    # no-op and any edit forces the WebView to refetch.
-    version = int(max(
-        os.path.getmtime(os.path.join(PANEL_SRC, f))
-        for f in os.listdir(PANEL_SRC) if f.endswith('.js')
-    ))
+    # Version the whole module graph by newest input mtime, so an unchanged
+    # deploy is a no-op and any edit forces a refetch of every file.
+    #
+    # This script's own mtime counts as an input: it rewrites the modules on the
+    # way out, so a change to *how* they are emitted has to invalidate caches
+    # just as a source edit does. Without that, fixing a bug in the emitter
+    # leaves every already-cached client pinned to the broken output.
+    inputs = [os.path.join(PANEL_SRC, f) for f in os.listdir(PANEL_SRC) if f.endswith('.js')]
+    inputs.append(os.path.abspath(__file__))
+    version = int(max(os.path.getmtime(p) for p in inputs))
+    copy_panel_js(version)
+    verify_graph(version)
 
     secrets = load_secrets()
     ha_ip = secrets.get('HA_IP', '10.10.10.100')
