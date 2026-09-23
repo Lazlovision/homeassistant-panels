@@ -21,6 +21,14 @@ kiosk_mode:
 title: Hallway V7
 path: hallway-v7
 
+# How this room appears in the room picker (tap the room name on any panel).
+# deploy_panel.py builds the picker list from these blocks.
+switcher:
+  name: Whole Home
+  icon: mdi:home-city-outline
+  order: 4
+  caption: Every room at once
+
 views:
 - title: Hallway
   path: hallway-v7

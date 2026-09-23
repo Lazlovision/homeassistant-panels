@@ -69,6 +69,10 @@ Copies the modules, bumps the `?v=` cache-bust, ensures the Lovelace resource an
 dashboard exist, then saves the config. Also accepts several rooms, `--all`, or
 `--js-only` (push modules without touching any dashboard config).
 
+**Changing the room list** (adding a room, or a `switcher:` block): deploy every room, since
+each dashboard carries its own copy of the list —
+`deploy_panel.py --all --promote`.
+
 The cache-bust is not optional. The Crestron WebView caches JS hard enough that a
 same-URL update is simply not picked up. The version is the newest module mtime, so
 an unchanged deploy is a no-op and any edit forces a refetch.
@@ -86,8 +90,17 @@ node F:/Homeassistant/take_test_snap.js office-v7
 ## 4. Room config schema
 
 ```yaml
+# top level of rooms/<room>.yaml, beside title/path — the room picker entry
+switcher:
+  name: Living Room        # default: the header section's name
+  icon: mdi:sofa-outline
+  order: 2
+  caption: ...             # shown instead of a temperature when there's no climate section
+
 - type: custom:room-panel-card
   theme: auto              # auto (follows sun.sun) | dark | light
+  return_home: true        # go back to this room when idle (see "Switching rooms")
+  # room: / rooms:         injected by deploy_panel.py — don't write them by hand
   screensaver:
     idle: 180              # seconds; 0 disables entirely
     climate: climate.x     # entity shown on the screensaver
@@ -106,7 +119,7 @@ takes the leftover space in its column.
 
 | kind | purpose | key options |
 |---|---|---|
-| `header` | room name + live clock | `name`, `clock` |
+| `header` | room name + live clock; tap → room picker, hold → reload | `name`, `clock` |
 | `weather` | pill + forecast sheet | `entity`, `outside` |
 | `air` | purifier pill + control sheet | `fan`, `pm25`, `pm1`, `pm10`, `particles`, `filter`, `led`, `lock` |
 | `scenes` | scene row with active-state highlight | `items[].name/icon/actions/match` |
@@ -118,6 +131,23 @@ takes the leftover space in its column.
 
 <sub>* sheet-only — see "Climate layout" below. `schedules` defaults to on; `schedules: false`
 hides the sheet's Schedules button — see "HVAC schedules" below.</sub>
+
+### Switching rooms
+
+Tap the room name (it has a ▾) to open the room picker: every room, with its temperature
+and mode. Picking one swaps the panel to that room's controls **in place** — no page
+navigation. The room's config is read from its own dashboard (`lovelace/config`), so it is
+exactly what that room's panel shows; the panel keeps its own screensaver and theme.
+
+- While another room is showing, a **↩ OFFICE** pill in the header goes straight back.
+- **When the panel goes idle it returns to its own room** before the screensaver shows, so it
+  never sits on the living room all night. `return_home: false` turns that off.
+- **Press and hold** the room name (1.2 s) still forces a hard reload.
+
+The list itself is built by `deploy_panel.py` from every `rooms/*.yaml` (see `switcher:` above)
+and injected as `rooms`, with `room` naming the panel's own. A room is linked by its
+production URL if promoted (office → `/office-panel`), else its `path`, and only if that
+dashboard exists in HA.
 
 ### Notable options
 

@@ -445,7 +445,7 @@ Never hardcode credentials. The push script reads `secrets.json` automatically.
 # --- V7 ---
 cd "F:/Homeassistant/homeassistant dashboards/scratch"
 python deploy_panel.py office          # one room
-python deploy_panel.py --all           # every room in rooms/
+python deploy_panel.py --all           # every room in rooms/ (needed after changing the room list)
 python deploy_panel.py office --js-only  # modules only, leave configs alone
 
 cd "F:/Homeassistant"

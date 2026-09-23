@@ -14,6 +14,13 @@ kiosk_mode:
 title: Living Room V7
 path: livingroom-v7
 
+# How this room appears in the room picker (tap the room name on any panel).
+# deploy_panel.py builds the picker list from these blocks.
+switcher:
+  name: Living Room
+  icon: mdi:sofa-outline
+  order: 2
+
 views:
 - title: Living Room
   path: livingroom-v7

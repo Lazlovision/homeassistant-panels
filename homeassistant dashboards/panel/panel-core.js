@@ -47,18 +47,100 @@ class RoomPanelCard extends HTMLElement {
   setConfig(config) {
     if (!config) throw new Error('room-panel-card: missing config');
     if (!config.sections) throw new Error('room-panel-card: config.sections is required');
+    // The config HA gives us is this panel's own room — "home". Other rooms
+    // are shown by swapping in their config (switchRoom), never by navigating.
+    this._homeConfig = config;
+    this._roomCache = {};
+    this._applyConfig(config);
+  }
+
+  /**
+   * Show a room's config. The first call just records it; later ones (the
+   * card editor, or switching rooms) rebuild the DOM from scratch — a room
+   * switch is a whole new set of sections, so there is nothing to diff.
+   */
+  _applyConfig(config) {
     this._config = config;
-    if (this._built) {
-      // Live config edits. Only happens in the HA card editor.
-      this._built = false;
-      this._destroySections();
-      this._sections = [];
-      this._prev = {};
-      if (this._saver) this._saver.destroy();
-      this._saver = null;
-      if (this.shadowRoot) this.shadowRoot.innerHTML = '';
-      this._build();
+    if (!this._built) return;
+    this._built = false;
+    this._destroySections();
+    this._sections = [];
+    this._prev = {};
+    if (this._saver) this._saver.destroy();
+    this._saver = null;
+    // A sheet from the old room is going away with the DOM: drop its close
+    // callback and any fade still pending, which would otherwise hide the
+    // next sheet opened in the new room.
+    if (this._sheetCloseT) clearTimeout(this._sheetCloseT);
+    this._sheetCloseT = null;
+    this._sheetOnClose = null;
+    if (this.shadowRoot) this.shadowRoot.innerHTML = '';
+    this._build();
+  }
+
+  /* ---- rooms ---- */
+
+  /** The room list the deploy script injected: [{id, name, icon, path, climate?, caption?}]. */
+  get rooms() {
+    return (this._homeConfig && this._homeConfig.rooms) || [];
+  }
+
+  get homeRoom() {
+    return this._homeConfig ? this._homeConfig.room : null;
+  }
+
+  get currentRoom() {
+    return this._config ? this._config.room : null;
+  }
+
+  /** True while this panel is showing a room other than its own. */
+  get isAway() {
+    return !!this._homeConfig && this._config !== this._homeConfig;
+  }
+
+  /**
+   * Swap to another room's controls, in place. Its config is read from that
+   * room's own dashboard, so it is always what that room's panel shows. The
+   * panel-level settings — screensaver, theme, the room list — stay this
+   * panel's own: the saver belongs to the device, not to the room on screen.
+   */
+  switchRoom(id) {
+    if (id === this.homeRoom) {
+      this._applyConfig(this._homeConfig);
+      return Promise.resolve();
     }
+    const room = this.rooms.filter((r) => r.id === id)[0];
+    if (!room) return Promise.reject(new Error('Unknown room "' + id + '"'));
+    return this.callWS({ type: 'lovelace/config', url_path: room.path })
+      .then((lovelace) => {
+        const card = findRoomCard(lovelace);
+        if (!card) throw new Error(room.name + "'s dashboard has no room panel on it.");
+        const home = this._homeConfig;
+        const cfg = Object.assign({}, card, {
+          room: room.id,
+          rooms: home.rooms,
+          theme: home.theme,
+          screensaver: home.screensaver
+        });
+        this._roomCache[room.id] = cfg;
+        return cfg;
+      }, (err) => {
+        // Offline for a moment? The last copy we had is better than nothing.
+        if (this._roomCache[room.id]) return this._roomCache[room.id];
+        throw err;
+      })
+      .then((cfg) => this._applyConfig(cfg));
+  }
+
+  /**
+   * The idle countdown ran out. A panel left on another room goes back to its
+   * own first (unless `return_home: false`), so the saver — and whoever walks
+   * up to the panel next — sees this room.
+   */
+  idle(saver) {
+    if (saver !== this._saver) return;
+    if (this.isAway && this._homeConfig.return_home !== false) this._applyConfig(this._homeConfig);
+    if (this._saver) this._saver.show();
   }
 
   getCardSize() {
@@ -499,6 +581,18 @@ class RoomPanelCard extends HTMLElement {
   }
 }
 
+/** The room-panel-card on a dashboard's config, or null. */
+function findRoomCard(lovelace) {
+  const views = (lovelace && lovelace.views) || [];
+  for (let i = 0; i < views.length; i++) {
+    const cards = views[i].cards || [];
+    for (let j = 0; j < cards.length; j++) {
+      if (cards[j] && cards[j].type === 'custom:room-panel-card') return cards[j];
+    }
+  }
+  return null;
+}
+
 /**
  * The `?v=` cache-bust this module was actually fetched with — i.e. which build
  * this panel is really running, as opposed to which build is on the server.
@@ -626,7 +720,8 @@ class Screensaver {
     if (this.visible || this._dead) return;
     if (this._idleTimer) clearTimeout(this._idleTimer);
     if (this.idleMs <= 0) return;
-    this._idleTimer = setTimeout(() => this.show(), this.idleMs);
+    // Through the panel, which may first take the panel back to its own room.
+    this._idleTimer = setTimeout(() => this.panel.idle(this), this.idleMs);
   }
 
   show() {

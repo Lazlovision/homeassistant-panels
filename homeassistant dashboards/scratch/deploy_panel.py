@@ -147,7 +147,16 @@ def verify_graph(version):
     print(f'Verified: every relative import carries ?v={version}')
 
 
-def load_room(room):
+def find_card(data):
+    """The room-panel-card in a room YAML (or a dashboard config), or None."""
+    for view in data.get('views') or []:
+        for card in view.get('cards') or []:
+            if card.get('type') == 'custom:room-panel-card':
+                return card
+    return None
+
+
+def read_room_yaml(room):
     path = os.path.join(ROOMS_DIR, f'{room}.yaml')
     if not os.path.exists(path):
         available = [f[:-5] for f in os.listdir(ROOMS_DIR) if f.endswith('.yaml')]
@@ -155,7 +164,68 @@ def load_room(room):
         print('       Available rooms: ' + ', '.join(sorted(available)))
         sys.exit(1)
     with open(path, 'r', encoding='utf-8') as f:
-        data = yaml.safe_load(f)
+        return yaml.safe_load(f)
+
+
+def switch_path(room, data):
+    """The dashboard a room is opened from in the room picker: its production URL
+    if it has been promoted (what its own panel shows), else its dev path."""
+    live = [p for p in PRODUCTION_URL_PATHS.get(room, []) if p]
+    return live[0] if live else data.get('path')
+
+
+def room_catalog(existing_paths):
+    """
+    The room picker's list, built from every rooms/*.yaml. Injected into every
+    room's card config as `rooms`, so the list lives in one place.
+
+    A room is listed only if its dashboard exists in HA (or is being deployed in
+    this run) - the picker loads a room's config from its dashboard. Because the
+    list is baked in at deploy time, adding a room means redeploying the others:
+    `deploy_panel.py --all --promote`.
+
+    Each room YAML may carry a top-level `switcher:` block (name, icon, order,
+    caption); anything missing falls back to the header name and defaults.
+    """
+    entries = []
+    for fname in sorted(os.listdir(ROOMS_DIR)):
+        if not fname.endswith('.yaml'):
+            continue
+        room = fname[:-5]
+        data = read_room_yaml(room)
+        path = switch_path(room, data)
+        if path not in existing_paths:
+            continue
+        card = find_card(data) or {}
+        sw = data.get('switcher') or {}
+        sections = []
+        for region in (card.get('sections') or {}).values():
+            sections.extend(region if isinstance(region, list) else [region])
+        header = next((x for x in sections if x and x.get('kind') == 'header'), {})
+        climate = next((x.get('entity') for x in sections if x and x.get('kind') == 'climate'), None)
+        entry = {
+            'id': room,
+            'name': sw.get('name') or header.get('name') or data.get('title', room),
+            'icon': sw.get('icon', 'mdi:home-outline'),
+            'path': path,
+        }
+        if climate:
+            entry['climate'] = climate
+        if sw.get('caption'):
+            entry['caption'] = sw['caption']
+        entries.append((sw.get('order', 99), room, entry))
+    return [e for _, _, e in sorted(entries, key=lambda x: (x[0], x[1]))]
+
+
+def load_room(room, catalog=None):
+    data = read_room_yaml(room)
+    path = os.path.join(ROOMS_DIR, f'{room}.yaml')
+
+    card = find_card(data)
+    if card is not None and catalog is not None:
+        # Which room this is, and every room the picker can switch to.
+        card['room'] = room
+        card['rooms'] = catalog
 
     url_path = data.get('path')
     if not url_path:
@@ -322,8 +392,16 @@ async def main(rooms, js_only, do_promote):
             if js_only:
                 print('--js-only: skipping dashboard configs.')
             else:
+                existing = {d.get('url_path') for d in await ha.dashboards()}
                 for room in rooms:
-                    url_path, title, config = load_room(room)
+                    data = read_room_yaml(room)
+                    existing.add(data.get('path'))
+                    if do_promote:
+                        existing.update(p for p in PRODUCTION_URL_PATHS.get(room, []) if p)
+                catalog = room_catalog(existing)
+                print('Room picker: ' + ', '.join(f"{e['name']} (/{e['path']})" for e in catalog))
+                for room in rooms:
+                    url_path, title, config = load_room(room, catalog)
                     await ensure_dashboard(ha, url_path, title)
                     await save_config(ha, url_path, config)
                     if do_promote:

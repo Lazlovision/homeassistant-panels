@@ -14,6 +14,13 @@ kiosk_mode:
 title: Bedroom V7
 path: bedroom-v7
 
+# How this room appears in the room picker (tap the room name on any panel).
+# deploy_panel.py builds the picker list from these blocks.
+switcher:
+  name: Bedroom
+  icon: mdi:bed-outline
+  order: 3
+
 views:
 - title: Bedroom
   path: bedroom-v7

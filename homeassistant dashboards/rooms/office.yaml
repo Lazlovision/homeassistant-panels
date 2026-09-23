@@ -13,6 +13,13 @@ kiosk_mode:
 title: Office V7
 path: office-v7
 
+# How this room appears in the room picker (tap the room name on any panel).
+# deploy_panel.py builds the picker list from these blocks.
+switcher:
+  name: Office
+  icon: mdi:desk
+  order: 1
+
 views:
 - title: Office
   path: office-v7

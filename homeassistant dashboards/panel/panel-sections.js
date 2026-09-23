@@ -44,11 +44,17 @@ function runActions(section, actions) {
 }
 
 /* ==========================================================================
- * header — room identity + live clock
+ * header — room identity, live clock, room picker
  * ==========================================================================
  * v6 showed the time only on the screensaver. Every Crestron Home and Josh.ai
  * panel keeps it persistently visible; it is the single most-glanced-at value
  * on a wall panel.
+ *
+ * Tapping the room name opens the room picker: every room in `rooms` (injected
+ * by deploy_panel.py), each with its temperature and mode. Picking one swaps
+ * this panel to that room's controls in place (RoomPanelCard.switchRoom).
+ * While another room is showing, a pill offers the way back, and the panel
+ * returns to its own room by itself when it goes idle.
  */
 class HeaderSection extends Section {
   watches() {
@@ -56,6 +62,9 @@ class HeaderSection extends Section {
   }
 
   build() {
+    const rooms = this.panel.rooms;
+    const canSwitch = rooms.length > 1;
+
     const name = h('div', {
       style: {
         'font-size': U(38),
@@ -66,6 +75,9 @@ class HeaderSection extends Section {
       },
       text: this.config.name || 'Room'
     });
+    // The chevron is the only hint that the name does something when tapped.
+    const nameRow = h('div', { style: { display: 'flex', 'align-items': 'center', gap: U(2) } },
+      [name, canSwitch ? icon('mdi:chevron-down', U(30), 'var(--text-3)') : null]);
 
     const clock = h('div', {
       style: {
@@ -85,23 +97,46 @@ class HeaderSection extends Section {
     });
 
     const wrap = h('div', { style: { display: 'flex', 'align-items': 'center', gap: U(8) } },
-      this.config.clock === false ? [name] : [name, dot, clock]);
+      this.config.clock === false ? [nameRow] : [nameRow, dot, clock]);
 
-    // Tap = soft SPA refresh (retained from v6 as a recovery affordance).
-    // Long-press = HARD reload, which is the only thing that makes an
-    // already-open panel refetch the JS module.
+    // Tap = room picker (with no other rooms configured, the old soft SPA
+    // refresh). Long-press = HARD reload, which is the only thing that makes
+    // an already-open panel refetch the JS module.
     //
-    // This matters: the Crestron WebView caches modules by URL, so bumping the
+    // That matters: the Crestron WebView caches modules by URL, so bumping the
     // ?v= cache-bust at deploy only takes effect on the next page load. A panel
     // left running keeps executing the previous build indefinitely, which looks
     // like "the fix didn't work" rather than "this panel is stale".
     tappable(wrap, () => {
-      window.dispatchEvent(new CustomEvent('location-changed'));
+      if (canSwitch) this._openRooms();
+      else window.dispatchEvent(new CustomEvent('location-changed'));
     }, { scale: 0.96, longPress: 1200, onLongPress: () => window.location.reload() });
 
+    const kids = [wrap];
+    if (this.panel.isAway) {
+      // Not the room you are standing in: say so, and offer the way back.
+      const home = rooms.filter((r) => r.id === this.panel.homeRoom)[0];
+      const back = h('div', {
+        class: 'pill',
+        style: {
+          height: U(46), padding: '0 ' + U(18), 'margin-left': U(16), gap: U(8),
+          background: ACCENT.primary + '1F', border: '1.5px solid ' + ACCENT.primary + '66'
+        }
+      }, [
+        icon('mdi:keyboard-return', U(24), ACCENT.primary),
+        h('div', {
+          style: { 'font-size': U(17), 'font-weight': '800', 'letter-spacing': '0.04em', color: ACCENT.primary },
+          text: (home ? home.name : 'Home').toUpperCase()
+        })
+      ]);
+      tappable(back, () => this.panel.switchRoom(this.panel.homeRoom), { scale: 0.95 });
+      kids.push(back);
+    }
+
     this._r = { clock: clock };
-    if (this.config.clock !== false) this._startClock();
-    return wrap;
+    this._clockOn = this.config.clock !== false;
+    if (this._clockOn) this._startClock();
+    return h('div', { style: { display: 'flex', 'align-items': 'center' } }, kids);
   }
 
   _startClock() {
@@ -116,13 +151,127 @@ class HeaderSection extends Section {
     };
     draw();
     // Align to the minute boundary: one tick per displayed change, no drift.
-    setTimeout(() => {
+    this._clockT = setTimeout(() => {
       draw();
-      setInterval(draw, 60000);
+      this._clockT = setInterval(draw, 60000);
     }, 60000 - (Date.now() % 60000) + 50);
   }
 
-  update() {}
+  /** Runs on every full resync — restarts the clock after a disconnect stopped it. */
+  update() {
+    if (this._clockOn && !this._clockT) this._startClock();
+  }
+
+  /**
+   * Room switches rebuild every section, so a clock left running here would
+   * leak one timer per switch, each writing into a detached node forever.
+   */
+  destroy() {
+    if (this._clockT) {
+      clearTimeout(this._clockT);
+      clearInterval(this._clockT);
+    }
+    this._clockT = null;
+  }
+
+  _openRooms() {
+    const st = this.states;
+    const cur = this.panel.currentRoom;
+    const home = this.panel.homeRoom;
+    const err = h('div', {
+      style: { 'font-size': U(16), 'font-weight': '700', color: ACCENT.bad, 'min-height': U(20), 'text-align': 'center' }
+    });
+    let busy = false;
+
+    const tiles = this.panel.rooms.map((room) => {
+      const isCur = room.id === cur;
+      const ic = icon(room.icon || 'mdi:home-outline', U(38), isCur ? ACCENT.primary : 'var(--text-2)');
+      const badge = h('div', {
+        style: {
+          width: U(68), height: U(68), 'border-radius': U(18), 'flex-shrink': '0',
+          display: 'flex', 'align-items': 'center', 'justify-content': 'center',
+          background: isCur ? ACCENT.primary + '26' : 'var(--card-2)'
+        }
+      }, [ic]);
+
+      const status = h('div', {
+        style: {
+          'font-size': U(18), 'font-weight': '800', 'margin-top': U(4), color: 'var(--text-2)',
+          'white-space': 'nowrap', overflow: 'hidden', 'text-overflow': 'ellipsis'
+        }
+      });
+      const paintStatus = () => {
+        if (!room.climate || !st[room.climate]) {
+          setText(status, room.caption || '');
+          return;
+        }
+        const t = attrOf(st, room.climate, 'current_temperature', null);
+        const md = modeDef(stateOf(st, room.climate, 'off'));
+        setText(status, (t === null ? '--' : (Math.round(t * 10) / 10).toFixed(1)) + '°  ·  ' + md.name);
+        setStyle(status, 'color', md.id === 'off' ? 'var(--text-2)' : md.color);
+      };
+      paintStatus();
+
+      const text = h('div', { style: { 'min-width': '0', flex: '1 1 auto' } }, [
+        h('div', {
+          style: {
+            'font-size': U(26), 'font-weight': '800', color: 'var(--text)', 'letter-spacing': '-0.01em',
+            'white-space': 'nowrap', overflow: 'hidden', 'text-overflow': 'ellipsis'
+          },
+          text: room.name
+        }),
+        status,
+        room.id === home
+          ? h('div', { class: 'label', style: { 'font-size': U(12), 'margin-top': U(6) }, text: 'This panel' })
+          : null
+      ]);
+
+      const tile = h('div', {
+        style: {
+          display: 'flex', 'align-items': 'center', gap: U(18), 'min-height': U(116),
+          padding: U(16) + ' ' + U(20), 'border-radius': U(22),
+          background: isCur ? ACCENT.primary + '14' : 'var(--card-2)',
+          border: isCur ? '2px solid ' + ACCENT.primary : '1px solid var(--border)'
+        }
+      }, [badge, text]);
+
+      tappable(tile, () => {
+        if (busy) return;
+        if (isCur) {
+          this.closeSheet();
+          return;
+        }
+        busy = true;
+        // Light the tile up at once; the swap lands when the room's config
+        // arrives, a moment later.
+        setStyle(tile, 'border', '2px solid ' + ACCENT.primary);
+        setStyle(tile, 'background', ACCENT.primary + '14');
+        setStyle(status, 'color', 'var(--text-2)');
+        setText(status, 'Opening…');
+        this.panel.switchRoom(room.id).catch((e) => {
+          busy = false;
+          setStyle(tile, 'border', '1px solid var(--border)');
+          setStyle(tile, 'background', 'var(--card-2)');
+          paintStatus();
+          setText(err, (e && e.message) || 'Could not open ' + room.name + '.');
+        });
+      }, { scale: 0.97 });
+      return tile;
+    });
+
+    const body = h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: U(12) } }, [
+      h('div', {
+        style: { display: 'grid', 'grid-template-columns': 'repeat(2, minmax(0, 1fr))', gap: U(14) }
+      }, tiles),
+      err,
+      h('div', {
+        style: { 'font-size': U(15), 'font-weight': '600', color: 'var(--text-3)', 'text-align': 'center' },
+        text: 'The panel comes back to its own room when it goes to sleep. ' +
+          'Press and hold the room name to reload the panel.'
+      })
+    ]);
+    this.openSheet('Rooms', 'mdi:home-switch-outline', body);
+  }
 }
 
 /* ==========================================================================
