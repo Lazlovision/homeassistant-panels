@@ -17,7 +17,7 @@ import {
   choiceGroup, toggleButton, stateOf, attrOf, weatherIcon, weatherLabel, ACCENT,
   HVAC_MODES, FAN_SPEEDS, NO_SETPOINT, modeDef
 } from './panel-base.js';
-import { ScheduleUI, nextEvent, fmt12 } from './panel-schedule.js';
+import { ScheduleUI } from './panel-schedule.js';
 
 /* Re-exported for convenience so sections can be imported from one place. */
 export { Section };
@@ -892,17 +892,14 @@ class ClimateSection extends Section {
     this._pNight = new Pending(CLIMATE_HOLD_MS, repaint);
     this._sheetRefs = null;
 
-    // Schedules are on unless a room opts out. They need the panel's HA user to
-    // be an admin (they are automations); see panel-schedule.js.
+    // Schedules are on unless a room opts out; reached from the climate sheet.
+    // They need the panel's HA user to be an admin (they are automations); see
+    // panel-schedule.js.
     this._sched = c.schedules === false ? null : new ScheduleUI(
       this,
-      () => {
-        this.panel.rewatch();
-        this._paintSchedChip(this.states);
-      },
+      () => this.panel.rewatch(),
       () => this._openSheet()
     );
-    this._schedT = null;
 
     // ---- row 1: label + live action badge --------------------------------
     const badgeIcon = icon('mdi:snowflake', U(16), ACCENT.cool);
@@ -1081,13 +1078,6 @@ class ClimateSection extends Section {
       vaneChip = mkChip('mdi:arrow-oscillating', () => this._openSheet());
       chips.push(vaneChip.el);
     }
-    // Next scheduled change, or "SCHEDULE" when there is none. Opens the
-    // schedule list directly.
-    let schedChip = null;
-    if (this._sched) {
-      schedChip = mkChip('mdi:calendar-clock', () => this._sched.openList());
-      chips.push(schedChip.el);
-    }
     const chipRow = h('div', {
       style: { display: 'flex', gap: U(12), width: '100%' }
     }, chips);
@@ -1102,7 +1092,7 @@ class ClimateSection extends Section {
       setVal: setVal, setLbl: setLbl, setBlock: setBlock,
       minus: minus, plus: plus,
       slider: slider, roomPip: roomPip, rangeRow: rangeRow,
-      modeChip: modeChip, fanChip: fanChip, vaneChip: vaneChip, schedChip: schedChip
+      modeChip: modeChip, fanChip: fanChip, vaneChip: vaneChip
     };
     return root;
   }
@@ -1111,8 +1101,6 @@ class ClimateSection extends Section {
     [this._pTemp, this._pMode, this._pFan, this._pVane, this._pNight].forEach((p) => {
       if (p) p.clear();
     });
-    if (this._schedT) clearTimeout(this._schedT);
-    this._schedT = null;
     if (this._sched) this._sched.destroy();
   }
 
@@ -1219,60 +1207,7 @@ class ClimateSection extends Section {
 
     this._syncSheet(st, mode, fan, vane);
 
-    if (this._sched) {
-      // First sight of real state: find this room's schedules. Once only — the
-      // store reloads itself after edits, and whenever the list is opened.
-      if (!this._sched.store.loaded && !this._sched.store.loading && ent) this._sched.store.load();
-      this._paintSchedChip(st);
-      this._sched.sync(st);
-    }
-  }
-
-  /**
-   * The schedule chip shows the next thing that will happen: a start time
-   * tinted with the mode it will switch to, or — while a window is running —
-   * when it ends. A single timeout, armed for that moment, moves it on; there
-   * is no polling.
-   */
-  _paintSchedChip(st) {
-    const chip = this._r && this._r.schedChip;
-    if (!chip) return;
-    const store = this._sched.store;
-    const items = store.items.map((i) => ({ spec: i.spec, enabled: store.enabled(i, st) }));
-    const nx = nextEvent(items, new Date());
-
-    let text = 'SCHEDULE';
-    let iconName = 'mdi:calendar-clock';
-    let icColor = 'var(--text-2)';
-    let txtColor = 'var(--text)';
-    let tint = null;
-    if (nx && nx.kind === 'start') {
-      text = fmt12(nx.item.spec.start);
-      tint = modeDef(nx.item.spec.mode).color;
-      icColor = tint;
-      txtColor = tint;
-    } else if (nx) {
-      text = fmt12(nx.item.spec.end.at);
-      iconName = 'mdi:clock-end';
-      icColor = 'var(--text)';
-    }
-    setText(chip.txt, text);
-    setStyle(chip.txt, 'color', txtColor);
-    chip.ic.setAttribute('icon', iconName);
-    setStyle(chip.ic, 'color', icColor);
-    setStyle(chip.el, 'border', '1px solid ' + (tint ? tint + '55' : 'var(--border)'));
-    setStyle(chip.el, 'background', tint ? tint + '14' : 'var(--card-2)');
-
-    if (this._schedT) clearTimeout(this._schedT);
-    this._schedT = null;
-    if (nx) {
-      // setTimeout caps out near 24.8 days; a week is the furthest this looks.
-      const wait = Math.max(1000, nx.at - Date.now() + 1500);
-      this._schedT = setTimeout(() => {
-        this._schedT = null;
-        this._paintSchedChip(this.states);
-      }, wait);
-    }
+    if (this._sched) this._sched.sync(st);
   }
 
   themeChanged() {
@@ -1378,10 +1313,23 @@ class ClimateSection extends Section {
       options.push(refs.night.el);
     }
     if (this._sched) {
+      // How many exist comes free from HA's state list — no config fetch.
+      const n = this._sched.store.scan(st).length;
       const sb = h('button', {
         class: 'btn',
         style: { height: U(60), 'font-size': U(17), gap: U(10), color: 'var(--text)' }
-      }, [icon('mdi:calendar-clock', U(22), ACCENT.primary), h('span', { text: 'Schedules' })]);
+      }, [
+        icon('mdi:calendar-clock', U(22), ACCENT.primary),
+        h('span', { text: 'Schedules' }),
+        n ? h('span', {
+          style: {
+            'min-width': U(26), height: U(26), padding: '0 ' + U(8), 'border-radius': U(13),
+            background: ACCENT.primary + '26', color: ACCENT.primary, 'font-size': U(15),
+            display: 'inline-flex', 'align-items': 'center', 'justify-content': 'center'
+          },
+          text: String(n)
+        }) : null
+      ]);
       tappable(sb, () => this._sched.openList(), { scale: 0.95 });
       options.push(sb);
     }

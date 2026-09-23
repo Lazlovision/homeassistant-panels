@@ -418,7 +418,7 @@ Never hardcode credentials. The push script reads `secrets.json` automatically.
 
 | Anti-Pattern | Correct Approach |
 |---|---|
-| Deleting `panel_hvac_*` automations as unexplained clutter | **They are the panel's HVAC schedules** (created from the climate card's schedule chip). Manage them on the panel. The panel's HA user must stay an admin for them to be editable. See `PANEL_V7.md` "HVAC schedules". |
+| Deleting `panel_hvac_*` automations or `input_text.panel_hvac_*` helpers as unexplained clutter | **They are the panel's HVAC schedules** (climate sheet → Schedules); each automation's helper holds its state across restarts. Manage them on the panel. The panel's HA user must stay an admin for them to be editable. See `PANEL_V7.md` "HVAC schedules". |
 | "Fixing" the office/bedroom HVAC power sensor to the room's own `_input_power` | **Leave it.** `sensor.air_conditioner_living_room_input_power` is correct on every room panel — multi-split system, the LR head reports whole-system draw (728 W vs 11 W). Confirmed by the owner 2026-08-10. See `AUDIT.md` §A1b. |
 | Writing new WebSocket push code | Use `scratch/push_clean_v6.py` for **v6**, `scratch/deploy_panel.py` for **V7** — check `scratch/` first |
 | Writing new screenshot code | Use `take_snap.js` or `take_test_snap.js` — check root `F:/Homeassistant/` first |

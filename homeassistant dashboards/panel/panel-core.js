@@ -347,6 +347,22 @@ class RoomPanelCard extends HTMLElement {
     });
   }
 
+  /** Websocket command, with the same error handling as callApi. */
+  callWS(msg) {
+    const hass = this._hass;
+    if (!hass || !hass.callWS) return Promise.reject(new Error('Not connected to Home Assistant'));
+    if (this._saver) this._saver.poke();
+    return hass.callWS(msg).catch((err) => {
+      const code = err && err.code;
+      let text = err && err.message ? err.message : 'Request failed';
+      if (code === 'unauthorized') text = "This panel's Home Assistant user needs administrator rights for this.";
+      console.error('room-panel-card: callWS failed', msg.type, err);
+      const e = new Error(text);
+      e.status = code === 'unauthorized' ? 401 : null;
+      throw e;
+    });
+  }
+
   /** Fire HA's own more-info dialog for an entity. */
   moreInfo(entityId) {
     this.dispatchEvent(

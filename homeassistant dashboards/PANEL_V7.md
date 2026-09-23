@@ -111,13 +111,13 @@ takes the leftover space in its column.
 | `air` | purifier pill + control sheet | `fan`, `pm25`, `pm1`, `pm10`, `particles`, `filter`, `led`, `lock` |
 | `scenes` | scene row with active-state highlight | `items[].name/icon/actions/match` |
 | `lights` | light list with brightness | `scroll`, `items[].entity/name/icon/accent/color` |
-| `climate` | hero temp, ± setpoint, range, chips → sheet, schedules | `entity`, `vane`, `night_mode`, `min`, `max`, `step`, `power`*, `isee`*, `schedules` |
+| `climate` | hero temp, ± setpoint, range, chips → sheet (+ schedules) | `entity`, `vane`, `night_mode`, `min`, `max`, `step`, `power`*, `isee`*, `schedules` |
 | `media` | transport bar | `entities`, `hide_when_idle`, `enrich: plex` |
 | `vacuum` | vacuum status + actions | `entity`, `status`, `battery`, `room` |
 | `climate-all` | whole-home HVAC presets | `rooms[]`, `presets[]` |
 
 <sub>* sheet-only — see "Climate layout" below. `schedules` defaults to on; `schedules: false`
-hides the chip and the sheet button — see "HVAC schedules" below.</sub>
+hides the sheet's Schedules button — see "HVAC schedules" below.</sub>
 
 ### Notable options
 
@@ -173,30 +173,81 @@ marker so you can see which way the room is heading.
 10mm — the floor for a fingertip, not comfortable on a wall panel you reach for
 without looking.
 
-The fourth chip is the schedule chip: the next scheduled start time, tinted with the mode
-it will switch to; while a window with an end time is running, the end time instead
-(clock-end icon); "SCHEDULE" when nothing is scheduled. Tapping it opens the schedule list.
-
 ### HVAC schedules
 
-"At 5:00 PM set COOL 22°, fan LOW — and at 11:00 PM put it back how it was." Created from
-the schedule chip, or **Schedules** in the climate sheet. Code: `panel/panel-schedule.js`.
+"At 5:00 PM set COOL 22°, fan LOW — and at 11:00 PM put it back how it was." Reached from
+**Schedules** in the climate sheet (it shows how many exist). There is deliberately no chip for
+it on the card. Code: `panel/panel-schedule.js`.
 
 **Each schedule is a Home Assistant automation**, written through HA's config API (the one
-the automation editor uses) with id `panel_hvac_<climate object id>_<base36 time>`. So:
+the automation editor uses) with id `panel_hvac_<climate object id>_<base36 time>`, plus one
+`input_text` helper with the **same id** that holds its state. So:
 
 - HA runs them — they fire while the panel sleeps, reloads or is unplugged, and several
   panels can never double-fire one. They are listed, with traces, under
   **Settings → Automations**, which is where to look if one misfires.
-- **The panel's HA user must be an admin** (the config API requires it). `office_panel` is;
-  `hall_panel` is not, but the hallway has no `climate` section. A non-admin panel shows
-  "needs administrator rights" in the sheet instead of failing silently.
-- The on/off switch in the list is just `automation.turn_on/turn_off`.
+- **The panel's HA user must be an admin** (the config API and helper creation require it).
+  `office_panel` is; `hall_panel` is not, but the hallway has no `climate` section. A
+  non-admin panel shows "needs administrator rights" in the sheet instead of failing silently.
+- The on/off switch in the list is just `automation.turn_on/turn_off`. Deleting a schedule
+  deletes its helper too.
 
 What a schedule does:
 
 | | |
 |---|---|
+| Start | on the chosen days: set mode (+ setpoint for COOL/HEAT/DRY, in one `set_temperature` call like the scene buttons), then fan speed unless KEEP |
+| Then: No end | nothing more — it stays on those settings until something changes them |
+| Then: Restore | at the end time, go back to however the unit was set **just before the start** |
+| Then: Turn off | at the end time, `set_hvac_mode: off` |
+
+The editor says which, in words, with the actual times ("At 11:00 PM it goes back to however
+it was set just before 5:00 PM"). A window may cross midnight (Fri 22:00 → Sat 02:00).
+
+**What Restore sends back** depends on how the unit was set, so it never wakes an idle unit
+with a setpoint or fan speed: was **off** → only "off"; was **AUTO/FAN** → mode and fan
+speed, no setpoint (the card's rule); otherwise mode, setpoint and fan speed.
+
+#### Restarts
+
+The helper records, as JSON: when the running window began (`start`), when it ends
+(`until`, only while one is running), the settings applied (`sig`), and what to go back to
+(`prev`, Restore only). It is an ordinary entity, so it survives restarts — unlike the
+in-memory `scene.create` snapshot an earlier draft used.
+
+A third trigger, **Home Assistant starting**, makes each schedule work out from the clock
+what should be true now and catch up:
+
+- a window whose end passed while HA was down is finished (restored / turned off) on boot;
+- a start HA missed is applied if its window is still running — for a schedule with no end,
+  if it came after the last start it applied;
+- a hand-made change in the middle of a running window is **not** undone by a restart.
+
+**Saving from the panel runs the same catch-up once** (`automation.trigger`, only if the
+schedule is switched on). Consequences worth knowing:
+
+- a schedule with an end, created or edited **inside its window, takes effect immediately**;
+- editing a running window's settings re-applies them but keeps the original "previous";
+- moving a running window's end into the past (or removing today) finishes it now;
+- a schedule with no end never replays a start time that has already passed today.
+
+The 27-scenario simulator used to verify this (restarts across start/end, overnight windows,
+DST, each "previous" state) steps through the generated automation and renders every template
+with live HA's engine — read-only. It lived in the session scratchpad.
+
+**Editing.** The schedule is stored verbatim in the automation's `variables.panel_schedule`
+and the triggers/actions are generated from it — the panel never parses actions back.
+Saving from the panel rewrites the automation. If you hand-edit one in HA and want to keep
+the edit, delete `panel_schedule`: the panel then lists it read-only (on/off and delete only).
+
+**The list** scrolls on its own, sized to four and a half rows so the cut-off row (plus a fade
+while there is more below) signals it; the header and buttons stay put. A row whose window is
+running says so ("Running now · back to previous at 11:00 PM"), read from the helper.
+
+Verified against live HA 2026.7.3 with `validate_config` and `render_template` (read-only), and
+touch-scrolling in headless Chrome at 1280×800. Not yet run end-to-end on the live system.
+
+---|---|
 | Start | on the chosen days: set mode (+ setpoint for COOL/HEAT/DRY, in one `set_temperature` call like the scene buttons), then fan speed unless KEEP |
 | Then: No end | nothing more |
 | Then: Restore | at the end time, put back what was there at the start (see below) |
@@ -290,7 +341,6 @@ The rule is that nothing runs unless it is both visible and changing:
 | header clock | 1/min, minute-aligned | always |
 | screensaver clock + drift | 1/min, minute-aligned | only while the saver is visible |
 | media position | 1/s | only while a player is `playing` **and** the saver is hidden |
-| schedule chip | one-shot, at the next schedule event | while an enabled schedule exists |
 | `Pending` holds | one-shot, 2.5–6 s after a tap | only after a tap, until HA confirms |
 
 The media ticker writes two text nodes and one input value per tick, and only when they
