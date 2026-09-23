@@ -13,14 +13,14 @@
  */
 
 import {
-  Section, h, icon, tappable, setText, setStyle, clamp, fmtTime,
-  stateOf, attrOf, weatherIcon, ACCENT
+  Section, h, icon, tappable, setText, setStyle, clamp, fmtTime, U, Pending,
+  choiceGroup, toggleButton, stateOf, attrOf, weatherIcon, weatherLabel, ACCENT,
+  HVAC_MODES, FAN_SPEEDS, NO_SETPOINT, modeDef
 } from './panel-base.js';
+import { ScheduleUI, nextEvent, fmt12 } from './panel-schedule.js';
 
 /* Re-exported for convenience so sections can be imported from one place. */
 export { Section };
-
-const U = (n) => 'calc(' + n + ' * var(--u))';
 
 /** Standard card padding wrapper. */
 function card(children, extraStyle) {
@@ -224,7 +224,7 @@ class WeatherSection extends Section {
     ]);
 
     this.openSheet(
-      (attrOf(st, id, 'friendly_name', 'Weather')) + ' · ' + (stateOf(st, id, '').replace(/-/g, ' ')),
+      (attrOf(st, id, 'friendly_name', 'Weather')) + ' · ' + weatherLabel(stateOf(st, id, '')),
       weatherIcon(stateOf(st, id, null)),
       h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: U(16) } }, [grid, forecast])
     );
@@ -294,6 +294,15 @@ class WeatherSection extends Section {
  * config, not code — v6 hardcoded three tiles and silently fell back to the
  * living room's sensors on the office panel.
  */
+const AIR_MODES = [
+  { id: 'auto', name: 'AUTO', color: ACCENT.good },
+  { id: 'night', name: 'NIGHT', color: ACCENT.good },
+  { id: 'low', name: 'LOW', pct: 33, color: ACCENT.good },
+  { id: 'medium', name: 'MED', pct: 66, color: ACCENT.good },
+  { id: 'high', name: 'HIGH', pct: 100, color: ACCENT.good },
+  { id: 'off', name: 'OFF', color: ACCENT.off }
+];
+
 class AirSection extends Section {
   watches() {
     const c = this.config;
@@ -315,6 +324,12 @@ class AirSection extends Section {
       badge
     ]);
     tappable(pill, () => this._openSheet());
+
+    const repaint = () => this._syncSheet(this.states);
+    this._pMode = new Pending(4000, repaint);
+    this._pLed = new Pending(4000, repaint);
+    this._pLock = new Pending(4000, repaint);
+    this._sheetRefs = null;
 
     this._r = { ic: ic, val: val, badge: badge };
     return pill;
@@ -346,6 +361,8 @@ class AirSection extends Section {
     setStyle(this._r.badge, 'color', col);
     setStyle(this._r.badge, 'background', col + '2E');
     setStyle(this._r.badge, 'border', '1px solid ' + col + '66');
+
+    this._syncSheet(st);
   }
 
   _openSheet() {
@@ -418,66 +435,79 @@ class AirSection extends Section {
       })
     ]);
 
-    const modes = [
-      { label: 'AUTO', act: () => this.call('fan', 'turn_on', { entity_id: c.fan, preset_mode: 'auto' }) },
-      { label: 'NIGHT', act: () => this.call('fan', 'turn_on', { entity_id: c.fan, preset_mode: 'night' }) },
-      { label: 'LOW', act: () => this.call('fan', 'set_percentage', { entity_id: c.fan, percentage: 33 }) },
-      { label: 'MED', act: () => this.call('fan', 'set_percentage', { entity_id: c.fan, percentage: 66 }) },
-      { label: 'HIGH', act: () => this.call('fan', 'set_percentage', { entity_id: c.fan, percentage: 100 }) },
-      { label: 'OFF', act: () => this.call('fan', 'turn_off', { entity_id: c.fan }) }
-    ];
-    const cur = stateOf(st, c.fan, 'off') === 'on'
-      ? String(attrOf(st, c.fan, 'preset_mode', '')).toUpperCase()
-      : 'OFF';
-
-    const modeRow = h('div', {
-      style: { display: 'grid', 'grid-template-columns': 'repeat(6, 1fr)', gap: U(10) }
-    }, modes.map((m) => {
-      const sel = cur === m.label;
-      const btn = h('button', {
-        class: 'btn',
-        style: {
-          height: U(58), 'font-size': U(17),
-          background: sel ? ACCENT.good : 'var(--card-2)',
-          color: sel ? '#FFFFFF' : 'var(--text)',
-          border: sel ? '1px solid ' + ACCENT.good : '1px solid var(--border)'
-        },
-        text: m.label
-      });
-      tappable(btn, () => { m.act(); this.closeSheet(); }, { scale: 0.93 });
-      return btn;
-    }));
+    // Live, like the climate sheet: the selection repaints on tap and follows
+    // HA while the sheet is open. It used to close on every tap instead, which
+    // hid the fact that nothing was repainted — and LOW/MED/HIGH could never
+    // show as selected anyway, since only preset_mode was checked.
+    const refs = {};
+    refs.mode = choiceGroup(AIR_MODES, {
+      cols: 6, height: 58, font: 17,
+      onPick: (m) => {
+        this._pMode.set(m.id);
+        if (m.id === 'off') this.call('fan', 'turn_off', { entity_id: c.fan });
+        else if (m.pct) this.call('fan', 'set_percentage', { entity_id: c.fan, percentage: m.pct });
+        else this.call('fan', 'turn_on', { entity_id: c.fan, preset_mode: m.id });
+        this.update(this.states);
+      }
+    });
 
     const toggles = [];
-    if (c.led) toggles.push(this._toggle('Display LED', 'mdi:led-on', c.led, 'light'));
-    if (c.lock) toggles.push(this._toggle('Child lock', 'mdi:lock', c.lock, 'switch'));
+    if (c.led) {
+      refs.led = toggleButton('Display LED', 'mdi:led-on', (on) => {
+        this._pLed.set(on ? 'on' : 'off');
+        this.call('light', on ? 'turn_on' : 'turn_off', { entity_id: c.led });
+      });
+      toggles.push(refs.led.el);
+    }
+    if (c.lock) {
+      refs.lock = toggleButton('Child lock', 'mdi:lock', (on) => {
+        this._pLock.set(on ? 'on' : 'off');
+        this.call('switch', on ? 'turn_on' : 'turn_off', { entity_id: c.lock });
+      });
+      toggles.push(refs.lock.el);
+    }
 
     const body = h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: U(16) } }, [
       header,
       readings,
       h('div', { class: 'label', text: 'Fan mode' }),
-      modeRow,
+      refs.mode.el,
       toggles.length
         ? h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(2, 1fr)', gap: U(10) } }, toggles)
         : null
     ]);
 
-    this.openSheet(this.config.name || 'Air purifier', 'mdi:air-purifier', body);
+    this.openSheet(this.config.name || 'Air purifier', 'mdi:air-purifier', body, () => {
+      if (this._sheetRefs === refs) this._sheetRefs = null;
+    });
+    this._sheetRefs = refs;
+    this._syncSheet(this.states);
   }
 
-  _toggle(label, iconName, entityId, domain) {
-    const on = stateOf(this.states, entityId, 'off') === 'on';
-    const btn = h('button', {
-      class: 'btn',
-      style: {
-        height: U(58), 'font-size': U(17), gap: U(10),
-        background: on ? ACCENT.primary + '28' : 'var(--card-2)',
-        color: on ? ACCENT.primary : 'var(--text-2)',
-        border: on ? '1px solid ' + ACCENT.primary : '1px solid var(--border)'
-      }
-    }, [icon(iconName, U(22), on ? ACCENT.primary : 'var(--text-2)'), h('span', { text: label })]);
-    tappable(btn, () => { this.call(domain, 'toggle', { entity_id: entityId }); this.closeSheet(); }, { scale: 0.95 });
-    return btn;
+  /** The selected mode: a preset if one is set, else the speed band, else off. */
+  _fanMode(st) {
+    const c = this.config;
+    if (stateOf(st, c.fan, 'off') !== 'on') return 'off';
+    const preset = attrOf(st, c.fan, 'preset_mode', null);
+    if (preset) return String(preset).toLowerCase();
+    const pct = parseFloat(attrOf(st, c.fan, 'percentage', NaN));
+    if (isNaN(pct)) return null;
+    // Band midpoints, because HA quantises to the unit's speed steps:
+    // 33 comes back as 32.97, 66 as 65.93.
+    return pct < 50 ? 'low' : pct < 83 ? 'medium' : 'high';
+  }
+
+  _syncSheet(st) {
+    const r = this._sheetRefs;
+    if (!r) return;
+    const c = this.config;
+    r.mode.set(this._pMode.get(this._fanMode(st)));
+    if (r.led) r.led.set(this._pLed.get(stateOf(st, c.led, 'off')) === 'on');
+    if (r.lock) r.lock.set(this._pLock.get(stateOf(st, c.lock, 'off')) === 'on');
+  }
+
+  destroy() {
+    [this._pMode, this._pLed, this._pLock].forEach((p) => p.clear());
   }
 }
 
@@ -512,8 +542,14 @@ class ScenesSection extends Section {
     });
 
     this._r = { buttons: [] };
+    // Which scene was just tapped. It lights up at once and stays lit until its
+    // `match` holds — or for the hold, for scenes with no match to confirm.
+    this._pScene = new Pending(3500, () => {
+      const saver = this.panel._saver;
+      if (!(saver && saver.visible)) this.update(this.states);
+    });
 
-    items.forEach((item) => {
+    items.forEach((item, idx) => {
       const ic = icon(item.icon || 'mdi:palette', U(44), ACCENT.primary);
       const label = h('div', {
         style: {
@@ -531,7 +567,11 @@ class ScenesSection extends Section {
         }
       }, [ic, label]);
 
-      tappable(btn, () => runActions(this, item.actions), { scale: 0.96 });
+      tappable(btn, () => {
+        this._pScene.set(idx);
+        this.update(this.states);
+        runActions(this, item.actions);
+      }, { scale: 0.96 });
       row.appendChild(btn);
       this._r.buttons.push({ el: btn, ic: ic, label: label, cfg: item });
     });
@@ -540,8 +580,14 @@ class ScenesSection extends Section {
   }
 
   update(st) {
-    this._r.buttons.forEach((b) => {
-      const active = this._isActive(b.cfg, st);
+    let forced = -1;
+    if (this._pScene.active) {
+      const p = this._pScene.value;
+      if (this._r.buttons[p] && this._isActive(this._r.buttons[p].cfg, st)) this._pScene.clear();
+      else forced = p;
+    }
+    this._r.buttons.forEach((b, i) => {
+      const active = forced >= 0 ? i === forced : this._isActive(b.cfg, st);
       setStyle(b.el, 'background', active ? ACCENT.primary : 'var(--card)');
       setStyle(b.el, 'border-color', active ? ACCENT.primary : 'var(--border)');
       setStyle(b.ic, 'color', active ? '#FFFFFF' : ACCENT.primary);
@@ -551,6 +597,10 @@ class ScenesSection extends Section {
 
   themeChanged() {
     this.update(this.states);
+  }
+
+  destroy() {
+    if (this._pScene) this._pScene.clear();
   }
 
   _isActive(cfg, st) {
@@ -654,13 +704,29 @@ class LightsSection extends Section {
         }
       }, [left, readout]);
 
-      // Tapping the header row (but not the palette button) toggles the light.
-      tappable(head, () => this.call('light', 'toggle', { entity_id: item.entity }), { scale: 0.99 });
-
       const slider = h('input', { type: 'range', min: '0', max: '100', class: 'slider' });
       slider.style.setProperty('--thumb', accent);
 
-      const row = { el: null, bulb: bulb, halo: halo, readout: readout, slider: slider, cfg: item, hold: 0 };
+      const row = {
+        el: null, bulb: bulb, halo: halo, readout: readout, slider: slider, cfg: item, hold: 0,
+        lastPct: 100,
+        // on/off as last tapped, held until the bulb reports it
+        pOn: new Pending(2500, () => {
+          const saver = this.panel._saver;
+          if (!(saver && saver.visible)) this.update(this.states);
+        })
+      };
+
+      // Tapping the header row (but not the palette button) toggles the light.
+      // Explicit on/off from what the row shows, rather than light.toggle, so a
+      // quick second tap undoes the first even before HA has caught up.
+      tappable(head, () => {
+        const ent = this.states[item.entity];
+        const on = row.pOn.get(ent ? ent.state === 'on' : false);
+        row.pOn.set(!on);
+        this.call('light', on ? 'turn_off' : 'turn_on', { entity_id: item.entity });
+        this.update(this.states);
+      }, { scale: 0.99 });
 
       // Optimistic: paint the new value immediately, then call the service, and
       // ignore inbound echoes briefly so the slider does not snap backwards
@@ -674,6 +740,7 @@ class LightsSection extends Section {
         ev.stopPropagation();
         const v = parseInt(slider.value, 10);
         row.hold = Date.now() + 900;
+        row.pOn.set(v > 1);
         if (v <= 1) this.call('light', 'turn_off', { entity_id: item.entity });
         else this.call('light', 'turn_on', { entity_id: item.entity, brightness_pct: v });
       });
@@ -702,9 +769,13 @@ class LightsSection extends Section {
     this._r.rows.forEach((row) => {
       if (row.hold > now) return; // user is driving this slider right now
       const ent = st[row.cfg.entity];
-      const on = ent ? ent.state === 'on' : false;
+      const on = !!row.pOn.get(ent ? ent.state === 'on' : false);
       const bright = ent && ent.attributes ? ent.attributes.brightness : null;
-      const pct = on ? (bright ? Math.round((bright / 255) * 100) : 100) : 0;
+      const reported = ent && ent.state === 'on' ? (bright ? Math.round((bright / 255) * 100) : 100) : 0;
+      if (reported > 0) row.lastPct = reported;
+      // Turning on optimistically: show the level it will most likely come
+      // back at (HA restores the last brightness), not 0%.
+      const pct = on ? (reported > 0 ? reported : row.lastPct) : 0;
       if (row.slider.value !== String(pct)) row.slider.value = String(pct);
       this._paintLevel(row, pct, on, ent);
     });
@@ -712,6 +783,10 @@ class LightsSection extends Section {
 
   themeChanged() {
     this.update(this.states);
+  }
+
+  destroy() {
+    this._r.rows.forEach((row) => row.pOn.clear());
   }
 
   _paintLevel(row, pct, on, ent) {
@@ -768,23 +843,17 @@ class LightsSection extends Section {
  *   - system power: not a glanceable value; lives in the sheet
  *   - i-see: was mislabelled as occupancy. See _openSheet().
  */
-const HVAC_MODES = [
-  { id: 'cool', name: 'COOL', icon: 'mdi:snowflake', color: ACCENT.cool },
-  { id: 'heat', name: 'HEAT', icon: 'mdi:fire', color: ACCENT.heat },
-  { id: 'auto', name: 'AUTO', icon: 'mdi:autorenew', color: ACCENT.auto },
-  { id: 'dry', name: 'DRY', icon: 'mdi:water-percent', color: ACCENT.dry },
-  { id: 'fan_only', name: 'FAN', icon: 'mdi:fan', color: ACCENT.fan_only },
-  { id: 'off', name: 'OFF', icon: 'mdi:power', color: ACCENT.off }
-];
-const FAN_SPEEDS = [
-  { id: 'auto', name: 'AUTO' },
-  { id: 'low', name: 'LOW' },
-  { id: 'medium', name: 'MED' },
-  { id: 'high', name: 'HIGH' }
-];
-
-/** Modes where a single target temperature is not meaningful. */
-const NO_SETPOINT = ['auto', 'fan_only', 'off'];
+/*
+ * HVAC_MODES, FAN_SPEEDS and NO_SETPOINT live in panel-base.js, shared with
+ * the scheduler.
+ *
+ * Every control on this card and its sheet paints optimistically: a tap
+ * repaints at once and holds that value (Pending) until the unit reports it.
+ * The Mitsubishi heads take a second or more to echo through ESPHome, and the
+ * sheet used to be drawn once at open and never repainted — tap LOW and AUTO
+ * stayed lit until the sheet was reopened.
+ */
+const CLIMATE_HOLD_MS = 6000;
 
 /**
  * Vane positions come through as arrow glyphs (↑↑, ↑, —, ↓, ↓↓) plus AUTO and
@@ -800,9 +869,11 @@ function vaneLabel(v) {
 class ClimateSection extends Section {
   watches() {
     const c = this.config;
-    // power / isee / night_mode are sheet-only: the sheet reads live state when
-    // it opens, so they do not need to trigger a re-render of this card.
-    return [c.entity, c.vane].filter(Boolean);
+    // power / isee are read once when the sheet opens. night_mode is watched
+    // so its toggle repaints while the sheet is up; the schedule automations
+    // so the chip and the list's switches follow them.
+    const ids = [c.entity, c.vane, c.night_mode].filter(Boolean);
+    return this._sched ? ids.concat(this._sched.store.entityIds()) : ids;
   }
 
   build() {
@@ -810,8 +881,28 @@ class ClimateSection extends Section {
     this._min = c.min === undefined ? 16 : c.min;
     this._max = c.max === undefined ? 30 : c.max;
     this._step = c.step === undefined ? 0.5 : c.step;
-    this._pending = null;
-    this._hold = 0;
+
+    // Setpoint, mode, fan, vane and night mode each hold the user's last
+    // request until the unit reports it back (see CLIMATE_HOLD_MS).
+    const repaint = () => this._repaint();
+    this._pTemp = new Pending(CLIMATE_HOLD_MS, repaint);
+    this._pMode = new Pending(CLIMATE_HOLD_MS, repaint);
+    this._pFan = new Pending(CLIMATE_HOLD_MS, repaint);
+    this._pVane = new Pending(CLIMATE_HOLD_MS, repaint);
+    this._pNight = new Pending(CLIMATE_HOLD_MS, repaint);
+    this._sheetRefs = null;
+
+    // Schedules are on unless a room opts out. They need the panel's HA user to
+    // be an admin (they are automations); see panel-schedule.js.
+    this._sched = c.schedules === false ? null : new ScheduleUI(
+      this,
+      () => {
+        this.panel.rewatch();
+        this._paintSchedChip(this.states);
+      },
+      () => this._openSheet()
+    );
+    this._schedT = null;
 
     // ---- row 1: label + live action badge --------------------------------
     const badgeIcon = icon('mdi:snowflake', U(16), ACCENT.cool);
@@ -915,15 +1006,13 @@ class ClimateSection extends Section {
     slider.addEventListener('input', (ev) => {
       ev.stopPropagation();
       const v = parseFloat(slider.value);
-      this._pending = v;
-      this._hold = Date.now() + 1200;
-      this._paintSetpoint(v, stateOf(this.states, c.entity, 'off'));
+      this._pTemp.set(v);
+      this._paintSetpoint(v, this._mode(this.states));
     });
     slider.addEventListener('change', (ev) => {
       ev.stopPropagation();
       const v = parseFloat(slider.value);
-      this._pending = v;
-      this._hold = Date.now() + 1200;
+      this._pTemp.set(v);
       this.call('climate', 'set_temperature', { entity_id: c.entity, temperature: v });
     });
     // Keep drags off the card beneath.
@@ -992,6 +1081,13 @@ class ClimateSection extends Section {
       vaneChip = mkChip('mdi:arrow-oscillating', () => this._openSheet());
       chips.push(vaneChip.el);
     }
+    // Next scheduled change, or "SCHEDULE" when there is none. Opens the
+    // schedule list directly.
+    let schedChip = null;
+    if (this._sched) {
+      schedChip = mkChip('mdi:calendar-clock', () => this._sched.openList());
+      chips.push(schedChip.el);
+    }
     const chipRow = h('div', {
       style: { display: 'flex', gap: U(12), width: '100%' }
     }, chips);
@@ -1006,15 +1102,34 @@ class ClimateSection extends Section {
       setVal: setVal, setLbl: setLbl, setBlock: setBlock,
       minus: minus, plus: plus,
       slider: slider, roomPip: roomPip, rangeRow: rangeRow,
-      modeChip: modeChip, fanChip: fanChip, vaneChip: vaneChip
+      modeChip: modeChip, fanChip: fanChip, vaneChip: vaneChip, schedChip: schedChip
     };
     return root;
+  }
+
+  destroy() {
+    [this._pTemp, this._pMode, this._pFan, this._pVane, this._pNight].forEach((p) => {
+      if (p) p.clear();
+    });
+    if (this._schedT) clearTimeout(this._schedT);
+    this._schedT = null;
+    if (this._sched) this._sched.destroy();
+  }
+
+  /** A hold lapsed: repaint from HA's state — unless the saver is up. */
+  _repaint() {
+    const saver = this.panel._saver;
+    if (saver && saver.visible) return;
+    this.update(this.states);
   }
 
   /* -- state helpers -- */
 
   _target(st) {
-    if (this._pending !== null && Date.now() < this._hold) return this._pending;
+    return parseFloat(this._pTemp.get(this._reportedTarget(st)));
+  }
+
+  _reportedTarget(st) {
     const t = attrOf(st, this.config.entity, 'temperature', null);
     if (t !== null && !isNaN(parseFloat(t))) return parseFloat(t);
     const lo = attrOf(st, this.config.entity, 'target_temp_low', null);
@@ -1023,20 +1138,25 @@ class ClimateSection extends Section {
     return cur === null ? 21.5 : parseFloat(cur);
   }
 
+  /** The mode to show: the one just tapped, until the unit confirms it. */
+  _mode(st) {
+    return this._pMode.get(stateOf(st, this.config.entity, 'off'));
+  }
+
   _step_(dir) {
     const st = this.states;
     const next = clamp(this._target(st) + dir * this._step, this._min, this._max);
-    this._pending = next;
-    this._hold = Date.now() + 1200;
-    this._paintSetpoint(next, stateOf(st, this.config.entity, 'off'));
+    this._pTemp.set(next);
+    this._paintSetpoint(next, this._mode(st));
     this.call('climate', 'set_temperature', { entity_id: this.config.entity, temperature: next });
   }
 
   update(st) {
     const c = this.config;
     const ent = st[c.entity];
-    const mode = ent ? ent.state : 'off';
-    const modeDef = HVAC_MODES.filter((m) => m.id === mode)[0] || HVAC_MODES[5];
+    // What the user last asked for wins until the unit confirms it.
+    const mode = this._pMode.get(ent ? ent.state : 'off');
+    const md = modeDef(mode);
 
     // hero + ambient mode wash
     const cur = attrOf(st, c.entity, 'current_temperature', null);
@@ -1046,23 +1166,25 @@ class ClimateSection extends Section {
       'background-image',
       mode === 'off'
         ? 'none'
-        : 'radial-gradient(ellipse 70% 80% at 50% 55%, ' + modeDef.color + '1F 0%, transparent 70%)'
+        : 'radial-gradient(ellipse 70% 80% at 50% 55%, ' + md.color + '1F 0%, transparent 70%)'
     );
-    setStyle(this._r.setBlock, 'border-color', mode === 'off' ? 'var(--border)' : modeDef.color + '4D');
+    setStyle(this._r.setBlock, 'border-color', mode === 'off' ? 'var(--border)' : md.color + '4D');
 
-    // action badge
+    // action badge. While a mode change is in flight, hvac_action still
+    // describes the old mode — say what is happening instead.
     const action = attrOf(st, c.entity, 'hvac_action', 'idle');
     let label;
-    if (mode === 'off') label = 'SYSTEM OFF';
+    if (this._pMode.active) label = mode === 'off' ? 'TURNING OFF…' : 'SWITCHING TO ' + md.name + '…';
+    else if (mode === 'off') label = 'SYSTEM OFF';
     else if (action === 'cooling' || action === 'heating') label = String(action).toUpperCase();
     else if (action === 'idle') label = 'IDLE · AT TARGET';
     else label = mode.toUpperCase() + ' ACTIVE';
     setText(this._r.badgeText, label);
-    setStyle(this._r.badgeText, 'color', modeDef.color);
-    setStyle(this._r.badge, 'background', modeDef.color + '24');
-    setStyle(this._r.badge, 'border', '1px solid ' + modeDef.color + '55');
-    this._r.badgeIcon.setAttribute('icon', modeDef.icon);
-    setStyle(this._r.badgeIcon, 'color', modeDef.color);
+    setStyle(this._r.badgeText, 'color', md.color);
+    setStyle(this._r.badge, 'background', md.color + '24');
+    setStyle(this._r.badge, 'border', '1px solid ' + md.color + '55');
+    this._r.badgeIcon.setAttribute('icon', md.icon);
+    setStyle(this._r.badgeIcon, 'color', md.color);
 
     // setpoint + range
     this._paintSetpoint(this._target(st), mode);
@@ -1077,21 +1199,79 @@ class ClimateSection extends Section {
     }
 
     // chips
-    setText(this._r.modeChip.txt, modeDef.name);
-    setStyle(this._r.modeChip.txt, 'color', modeDef.color);
-    setStyle(this._r.modeChip.el, 'border', '1px solid ' + modeDef.color + '55');
-    setStyle(this._r.modeChip.el, 'background', modeDef.color + '1F');
-    this._r.modeChip.ic.setAttribute('icon', modeDef.icon);
-    setStyle(this._r.modeChip.ic, 'color', modeDef.color);
+    setText(this._r.modeChip.txt, md.name);
+    setStyle(this._r.modeChip.txt, 'color', md.color);
+    setStyle(this._r.modeChip.el, 'border', '1px solid ' + md.color + '55');
+    setStyle(this._r.modeChip.el, 'background', md.color + '1F');
+    this._r.modeChip.ic.setAttribute('icon', md.icon);
+    setStyle(this._r.modeChip.ic, 'color', md.color);
 
-    const fan = String(attrOf(st, c.entity, 'fan_mode', 'auto')).toLowerCase();
+    const fan = this._pFan.get(String(attrOf(st, c.entity, 'fan_mode', 'auto')).toLowerCase());
     const fanDef = FAN_SPEEDS.filter((f) => f.id === fan)[0];
-    setText(this._r.fanChip.txt, 'FAN ' + (fanDef ? fanDef.name : fan.toUpperCase()));
+    setText(this._r.fanChip.txt, 'FAN ' + (fanDef ? fanDef.name : String(fan).toUpperCase()));
     setStyle(this._r.fanChip.txt, 'color', 'var(--text)');
 
+    const vane = c.vane ? this._pVane.get(stateOf(st, c.vane, null)) : null;
     if (this._r.vaneChip) {
-      setText(this._r.vaneChip.txt, 'VANE ' + vaneLabel(stateOf(st, c.vane, null)));
+      setText(this._r.vaneChip.txt, 'VANE ' + vaneLabel(vane));
       setStyle(this._r.vaneChip.txt, 'color', 'var(--text)');
+    }
+
+    this._syncSheet(st, mode, fan, vane);
+
+    if (this._sched) {
+      // First sight of real state: find this room's schedules. Once only — the
+      // store reloads itself after edits, and whenever the list is opened.
+      if (!this._sched.store.loaded && !this._sched.store.loading && ent) this._sched.store.load();
+      this._paintSchedChip(st);
+      this._sched.sync(st);
+    }
+  }
+
+  /**
+   * The schedule chip shows the next thing that will happen: a start time
+   * tinted with the mode it will switch to, or — while a window is running —
+   * when it ends. A single timeout, armed for that moment, moves it on; there
+   * is no polling.
+   */
+  _paintSchedChip(st) {
+    const chip = this._r && this._r.schedChip;
+    if (!chip) return;
+    const store = this._sched.store;
+    const items = store.items.map((i) => ({ spec: i.spec, enabled: store.enabled(i, st) }));
+    const nx = nextEvent(items, new Date());
+
+    let text = 'SCHEDULE';
+    let iconName = 'mdi:calendar-clock';
+    let icColor = 'var(--text-2)';
+    let txtColor = 'var(--text)';
+    let tint = null;
+    if (nx && nx.kind === 'start') {
+      text = fmt12(nx.item.spec.start);
+      tint = modeDef(nx.item.spec.mode).color;
+      icColor = tint;
+      txtColor = tint;
+    } else if (nx) {
+      text = fmt12(nx.item.spec.end.at);
+      iconName = 'mdi:clock-end';
+      icColor = 'var(--text)';
+    }
+    setText(chip.txt, text);
+    setStyle(chip.txt, 'color', txtColor);
+    chip.ic.setAttribute('icon', iconName);
+    setStyle(chip.ic, 'color', icColor);
+    setStyle(chip.el, 'border', '1px solid ' + (tint ? tint + '55' : 'var(--border)'));
+    setStyle(chip.el, 'background', tint ? tint + '14' : 'var(--card-2)');
+
+    if (this._schedT) clearTimeout(this._schedT);
+    this._schedT = null;
+    if (nx) {
+      // setTimeout caps out near 24.8 days; a week is the furthest this looks.
+      const wait = Math.max(1000, nx.at - Date.now() + 1500);
+      this._schedT = setTimeout(() => {
+        this._schedT = null;
+        this._paintSchedChip(this.states);
+      }, wait);
     }
   }
 
@@ -1125,7 +1305,9 @@ class ClimateSection extends Section {
     setStyle(this._r.rangeRow, 'opacity', disabled ? '0' : '1');
     setStyle(this._r.rangeRow, 'pointer-events', disabled ? 'none' : 'auto');
 
-    if (document.activeElement !== this._r.slider) {
+    // getRootNode(), not document: inside a shadow root document.activeElement
+    // is the host, so the old check never matched and could fight a drag.
+    if (this._r.slider.getRootNode().activeElement !== this._r.slider) {
       const v = String(clamp(target, this._min, this._max));
       if (this._r.slider.value !== v) this._r.slider.value = v;
     }
@@ -1134,90 +1316,78 @@ class ClimateSection extends Section {
 
   /* -- control sheet -- */
 
+  /**
+   * Every control here repaints in place: optimistically on tap, then from
+   * HA state via _syncSheet() for as long as the sheet is open. Refs are
+   * dropped when the sheet closes or is replaced.
+   */
   _openSheet() {
     const st = this.states;
     const c = this.config;
-    const mode = stateOf(st, c.entity, 'off');
-    const fan = String(attrOf(st, c.entity, 'fan_mode', 'auto')).toLowerCase();
+    const ent = c.entity;
 
     const grid = (cols, kids) =>
-      h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(' + cols + ', 1fr)', gap: U(12) } }, kids);
+      h('div', { style: { display: 'grid', 'grid-template-columns': 'repeat(' + cols + ', minmax(0, 1fr))', gap: U(12) } }, kids);
 
-    const modeBtns = HVAC_MODES.map((m) => {
-      const sel = mode === m.id;
-      const btn = h('button', {
-        class: 'btn',
-        style: {
-          height: U(66), gap: U(8),
-          background: sel ? m.color : 'var(--card-2)',
-          color: sel ? '#FFFFFF' : 'var(--text)',
-          border: sel ? '1px solid ' + m.color : '1px solid var(--border)',
-          'box-shadow': sel ? '0 ' + U(4) + ' ' + U(14) + ' ' + m.color + '66' : 'none'
-        }
-      }, [icon(m.icon, U(22), sel ? '#FFFFFF' : m.color), h('span', { text: m.name })]);
-      tappable(btn, () => this.call('climate', 'set_hvac_mode', { entity_id: c.entity, hvac_mode: m.id }), { scale: 0.93 });
-      return btn;
+    const refs = {};
+
+    refs.mode = choiceGroup(HVAC_MODES, {
+      cols: 3, height: 66, font: 19,
+      onPick: (m) => {
+        this._pMode.set(m.id);
+        this.call('climate', 'set_hvac_mode', { entity_id: ent, hvac_mode: m.id });
+        this.update(this.states);
+      }
     });
 
-    const fanBtns = FAN_SPEEDS.map((f) => {
-      const sel = fan === f.id;
-      const btn = h('button', {
-        class: 'btn',
-        style: {
-          height: U(60), 'font-size': U(17),
-          background: sel ? 'var(--text)' : 'var(--card-2)',
-          color: sel ? 'var(--card)' : 'var(--text-2)',
-          border: sel ? '1px solid var(--text)' : '1px solid var(--border)'
-        },
-        text: f.name
-      });
-      tappable(btn, () => this.call('climate', 'set_fan_mode', { entity_id: c.entity, fan_mode: f.id }), { scale: 0.93 });
-      return btn;
+    refs.fan = choiceGroup(FAN_SPEEDS, {
+      cols: 4, height: 60, look: 'ink',
+      onPick: (f) => {
+        this._pFan.set(f.id);
+        this.call('climate', 'set_fan_mode', { entity_id: ent, fan_mode: f.id });
+        this.update(this.states);
+      }
     });
 
-    const kids = [h('div', { class: 'label', text: 'System mode' }), grid(3, modeBtns),
-                  h('div', { class: 'label', text: 'Fan speed' }), grid(4, fanBtns)];
+    const kids = [h('div', { class: 'label', text: 'System mode' }), refs.mode.el,
+                  h('div', { class: 'label', text: 'Fan speed' }), refs.fan.el];
 
     if (c.vane) {
       const vaneEnt = st[c.vane];
       const opts = (vaneEnt && vaneEnt.attributes && vaneEnt.attributes.options) || [];
-      const curVane = vaneEnt ? vaneEnt.state : null;
       if (opts.length) {
-        const vaneBtns = opts.map((opt) => {
-          const sel = curVane === opt;
-          const btn = h('button', {
-            class: 'btn',
-            style: {
-              height: U(60), 'font-size': U(17),
-              background: sel ? ACCENT.primary + '33' : 'var(--card-2)',
-              color: sel ? ACCENT.primary : 'var(--text)',
-              border: sel ? '1.5px solid ' + ACCENT.primary : '1px solid var(--border)'
-            },
-            text: vaneLabel(opt)
-          });
-          tappable(btn, () => this.call('select', 'select_option', { entity_id: c.vane, option: opt }), { scale: 0.93 });
-          return btn;
+        refs.vane = choiceGroup(opts.map((o) => ({ id: o, name: vaneLabel(o) })), {
+          cols: Math.min(opts.length, 7), height: 60, look: 'tint',
+          onPick: (o) => {
+            this._pVane.set(o.id);
+            this.call('select', 'select_option', { entity_id: c.vane, option: o.id });
+            this.update(this.states);
+          }
         });
         kids.push(h('div', { class: 'label', text: 'Vane position' }));
-        kids.push(grid(Math.min(opts.length, 7), vaneBtns));
+        kids.push(refs.vane.el);
       }
     }
 
+    const options = [];
     if (c.night_mode) {
-      const on = stateOf(st, c.night_mode, 'off') === 'on';
-      const btn = h('button', {
+      refs.night = toggleButton('Night mode', 'mdi:weather-night', (on) => {
+        this._pNight.set(on ? 'on' : 'off');
+        this.call('switch', on ? 'turn_on' : 'turn_off', { entity_id: c.night_mode });
+      });
+      options.push(refs.night.el);
+    }
+    if (this._sched) {
+      const sb = h('button', {
         class: 'btn',
-        style: {
-          height: U(60), 'font-size': U(17), gap: U(10),
-          background: on ? ACCENT.primary + '28' : 'var(--card-2)',
-          color: on ? ACCENT.primary : 'var(--text-2)',
-          border: on ? '1px solid ' + ACCENT.primary : '1px solid var(--border)'
-        }
-      }, [icon('mdi:weather-night', U(22), on ? ACCENT.primary : 'var(--text-2)'),
-          h('span', { text: 'Night mode' })]);
-      tappable(btn, () => this.call('switch', 'toggle', { entity_id: c.night_mode }), { scale: 0.95 });
+        style: { height: U(60), 'font-size': U(17), gap: U(10), color: 'var(--text)' }
+      }, [icon('mdi:calendar-clock', U(22), ACCENT.primary), h('span', { text: 'Schedules' })]);
+      tappable(sb, () => this._sched.openList(), { scale: 0.95 });
+      options.push(sb);
+    }
+    if (options.length) {
       kids.push(h('div', { class: 'label', text: 'Options' }));
-      kids.push(grid(2, [btn]));
+      kids.push(grid(2, options));
     }
 
     // ---- diagnostics: read-only values that do not belong on the main card --
@@ -1256,8 +1426,23 @@ class ClimateSection extends Section {
     this.openSheet(
       this.config.name || 'Climate',
       'mdi:hvac',
-      h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: U(14) } }, kids)
+      h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: U(14) } }, kids),
+      () => {
+        if (this._sheetRefs === refs) this._sheetRefs = null;
+      }
     );
+    this._sheetRefs = refs;
+    this.update(this.states);
+  }
+
+  /** Repaint an open sheet's selections. Cheap: a handful of style writes. */
+  _syncSheet(st, mode, fan, vane) {
+    const r = this._sheetRefs;
+    if (!r) return;
+    r.mode.set(mode);
+    r.fan.set(fan);
+    if (r.vane) r.vane.set(vane);
+    if (r.night) r.night.set(this._pNight.get(stateOf(st, this.config.night_mode, 'off')) === 'on');
   }
 
   _diagRow(iconName, label, value, note, valueColor) {
@@ -1364,7 +1549,14 @@ class MediaSection extends Section {
         'box-shadow': '0 ' + U(3) + ' ' + U(10) + ' rgba(0,0,0,0.25)', 'flex-shrink': '0'
       }
     }, [playIcon]);
-    tappable(play, () => this._send('media_play_pause'), { scale: 0.88, guard: 250 });
+    tappable(play, () => {
+      const ent = this._active(this.states);
+      if (!ent) return;
+      // Flip the icon now; Plex can take a couple of seconds to report.
+      this._pPlay.set(this._pPlay.get(ent.state === 'playing' ? 'playing' : 'paused') === 'playing' ? 'paused' : 'playing');
+      this._send('media_play_pause');
+      this.update(this.states);
+    }, { scale: 0.88, guard: 250 });
 
     const pos = h('div', {
       style: { 'font-size': U(14), 'font-weight': '800', color: 'var(--text-2)', width: U(46), 'text-align': 'right' }
@@ -1375,8 +1567,17 @@ class MediaSection extends Section {
     const seek = h('input', { type: 'range', min: '0', max: '100', class: 'slider thin' });
     seek.style.setProperty('--thumb', ACCENT.primary);
     seek.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+    seek.addEventListener('touchstart', (ev) => ev.stopPropagation(), { passive: true });
+    // The 1s ticker writes seek.value; without a hold it yanked the thumb back
+    // under the finger mid-drag.
+    seek.addEventListener('input', (ev) => {
+      ev.stopPropagation();
+      this._seekHold = Date.now() + 2500;
+      setText(this._r.pos, fmtTime(parseFloat(seek.value)));
+    });
     seek.addEventListener('change', (ev) => {
       ev.stopPropagation();
+      this._seekHold = Date.now() + 2500;
       this._send('media_seek', { seek_position: parseFloat(seek.value) });
     });
 
@@ -1399,14 +1600,18 @@ class MediaSection extends Section {
     const mute = h('div', { style: { display: 'flex', 'align-items': 'center', padding: U(12) } }, [muteIcon]);
     tappable(mute, () => {
       const ent = this._active(this.states);
-      const muted = ent && ent.attributes ? !!ent.attributes.is_volume_muted : false;
+      if (!ent) return;
+      const muted = this._pMute.get(!!(ent.attributes && ent.attributes.is_volume_muted));
+      this._pMute.set(!muted);
       this._send('volume_mute', { is_volume_muted: !muted });
+      this.update(this.states);
     }, { scale: 0.88, guard: 250 });
 
     const vol = h('input', { type: 'range', min: '0', max: '100', class: 'slider thin' });
     vol.style.width = U(110);
     vol.style.setProperty('--thumb', 'var(--text)');
     vol.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+    vol.addEventListener('touchstart', (ev) => ev.stopPropagation(), { passive: true });
     vol.addEventListener('input', (ev) => {
       ev.stopPropagation();
       this._volHold = Date.now() + 900;
@@ -1436,7 +1641,14 @@ class MediaSection extends Section {
     }, [info, centre, right]);
 
     this._volHold = 0;
+    this._seekHold = 0;
     this._artUrl = null;
+    const repaint = () => {
+      const saver = this.panel._saver;
+      if (!(saver && saver.visible)) this.update(this.states);
+    };
+    this._pPlay = new Pending(3000, repaint);
+    this._pMute = new Pending(3000, repaint);
     this._r = {
       bar: bar, art: art, artFallback: artFallback, title: title, sub: sub,
       playIcon: playIcon, pos: pos, dur: dur, seek: seek,
@@ -1547,12 +1759,15 @@ class MediaSection extends Section {
     // delivers over the authenticated websocket — nothing secret lives in the
     // config. v6 hardcoded the token in the dashboard YAML and committed it
     // (AUDIT.md §A2). Rotating the token in Plex takes effect here with no edit.
+    //
+    // This used to `return` once a title was cached, which skipped everything
+    // below — artwork, play/pause, progress, volume and mute all froze for as
+    // long as a Plex-enriched item was playing. Only the title is special here.
     if (this.config.enrich === 'plex' && !a.media_title && !a.media_series_title) {
       const enriched = this._plexLookup(a);
       if (enriched) {
-        setText(this._r.title, enriched.title);
-        setText(this._r.sub, enriched.sub);
-        return;
+        title = enriched.title;
+        sub = enriched.sub;
       }
     }
 
@@ -1580,12 +1795,13 @@ class MediaSection extends Section {
     }
 
     // -- transport ----------------------------------------------------------
-    this._r.playIcon.setAttribute('icon', ent.state === 'playing' ? 'mdi:pause' : 'mdi:play');
+    const playing = this._pPlay.get(ent.state === 'playing' ? 'playing' : 'paused') === 'playing';
+    this._r.playIcon.setAttribute('icon', playing ? 'mdi:pause' : 'mdi:play');
     this._paintProgress(ent);
     this._syncTicker(ent);
 
     // -- volume -------------------------------------------------------------
-    const muted = !!a.is_volume_muted;
+    const muted = !!this._pMute.get(!!a.is_volume_muted);
     this._r.muteIcon.setAttribute('icon', muted ? 'mdi:volume-off' : 'mdi:volume-high');
     setStyle(this._r.muteIcon, 'color', muted ? ACCENT.bad : 'var(--text)');
     if (Date.now() > this._volHold) {
@@ -1617,16 +1833,17 @@ class MediaSection extends Section {
     }
     if (dur > 0) position = Math.min(position, dur);
 
+    // Don't fight the user mid-drag. (This used to test document.activeElement,
+    // which inside a shadow root is the host element — so it never held.)
+    if (Date.now() < this._seekHold) return;
+
     setText(this._r.pos, fmtTime(position));
     setText(this._r.dur, fmtTime(dur));
 
     const max = String(dur > 0 ? dur : 100);
     if (this._r.seek.max !== max) this._r.seek.max = max;
-    // Don't fight the user mid-drag.
-    if (document.activeElement !== this._r.seek) {
-      const v = String(Math.round(position));
-      if (this._r.seek.value !== v) this._r.seek.value = v;
-    }
+    const v = String(Math.round(position));
+    if (this._r.seek.value !== v) this._r.seek.value = v;
   }
 
   /**
@@ -1688,6 +1905,8 @@ class MediaSection extends Section {
   destroy() {
     if (this._tick) clearInterval(this._tick);
     this._tick = null;
+    if (this._pPlay) this._pPlay.clear();
+    if (this._pMute) this._pMute.clear();
   }
 
   themeChanged() {

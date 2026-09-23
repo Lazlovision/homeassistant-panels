@@ -105,12 +105,25 @@ class RoomPanelCard extends HTMLElement {
 
   connectedCallback() {
     if (this._config && !this._built) this._build();
+    // Re-attached after a disconnect (HA does this on some navigations): the
+    // DOM is intact, so resync it and re-arm the idle countdown.
+    else if (this._built) {
+      if (this._hass && !this._raf) {
+        this._raf = requestAnimationFrame(() => {
+          this._raf = 0;
+          this._flush(true);
+        });
+      }
+      if (this._saver) this._saver.poke();
+    }
   }
 
   disconnectedCallback() {
     if (this._raf) cancelAnimationFrame(this._raf);
     this._raf = 0;
-    if (this._saver) this._saver.destroy();
+    // pause, not destroy: this element may be re-attached, and a destroyed
+    // saver would never come back.
+    if (this._saver) this._saver.pause();
     this._destroySections();
   }
 
@@ -175,14 +188,7 @@ class RoomPanelCard extends HTMLElement {
       }
     }
 
-    // Union of every watched entity, plus sun.sun when theming automatically.
-    const seen = {};
-    for (let i = 0; i < this._sections.length; i++) {
-      const w = this._sections[i].watches() || [];
-      for (let j = 0; j < w.length; j++) if (w[j]) seen[w[j]] = 1;
-    }
-    if (this._themeMode() === 'auto') seen['sun.sun'] = 1;
-    this._watched = Object.keys(seen);
+    this.rewatch();
 
     // Sheet and screensaver live in the same shadow root as everything else.
     this._buildSheet(root);
@@ -195,6 +201,23 @@ class RoomPanelCard extends HTMLElement {
 
     this._applyTheme(this._computeNight(this.states), true);
     this._flush(true);
+  }
+
+  /**
+   * Recompute the union of every watched entity, plus sun.sun when theming
+   * automatically. Runs once at build; a section whose interests change at
+   * runtime (the climate scheduler discovering its automations) calls it again.
+   * Newly-watched ids have no snapshot, so they read as dirty on the next hass
+   * push and their section updates once.
+   */
+  rewatch() {
+    const seen = {};
+    for (let i = 0; i < this._sections.length; i++) {
+      const w = this._sections[i].watches() || [];
+      for (let j = 0; j < w.length; j++) if (w[j]) seen[w[j]] = 1;
+    }
+    if (this._themeMode() === 'auto') seen['sun.sun'] = 1;
+    this._watched = Object.keys(seen);
   }
 
   _makeSection(cfg) {
@@ -300,6 +323,30 @@ class RoomPanelCard extends HTMLElement {
     });
   }
 
+  /**
+   * REST call to HA's /api/ (the config endpoints have no websocket equivalent).
+   * Unlike callService this does not swallow failures — the caller shows them —
+   * but it does normalise them into an Error with a message a person can read.
+   */
+  callApi(method, path, data) {
+    const hass = this._hass;
+    if (!hass || !hass.callApi) return Promise.reject(new Error('Not connected to Home Assistant'));
+    if (this._saver) this._saver.poke();
+    return hass.callApi(method, path, data).catch((err) => {
+      const status = err && (err.status_code || err.status);
+      let msg = err && err.body && err.body.message ? err.body.message : null;
+      if (!msg && err && typeof err.error === 'string') msg = err.error;
+      if (!msg && err && err.message) msg = err.message;
+      if (status === 401 || status === 403) {
+        msg = "This panel's Home Assistant user needs administrator rights for this.";
+      }
+      console.error('room-panel-card: callApi failed', method, path, err);
+      const e = new Error(msg || 'Request failed');
+      e.status = status;
+      throw e;
+    });
+  }
+
   /** Fire HA's own more-info dialog for an entity. */
   moreInfo(entityId) {
     this.dispatchEvent(
@@ -327,10 +374,20 @@ class RoomPanelCard extends HTMLElement {
   /**
    * Show a modal. `body` is a DOM node built by the caller; the sheet reuses
    * one container element rather than constructing an overlay per open.
+   *
+   * `onClose` runs when this sheet goes away — closed, or replaced by another
+   * sheet. Sections that keep refs into a live sheet drop them there.
    */
-  openSheet(title, iconName, body) {
+  openSheet(title, iconName, body, onClose) {
     const panel = this._sheetPanel;
+    // A close still fading out would otherwise hide this sheet 220ms from now
+    // and empty it: tap ✕ then quickly open another sheet and it vanished.
+    if (this._sheetCloseT) clearTimeout(this._sheetCloseT);
+    this._sheetCloseT = null;
+    this._runSheetOnClose();
+    this._sheetOnClose = typeof onClose === 'function' ? onClose : null;
     while (panel.firstChild) panel.removeChild(panel.firstChild);
+    panel.scrollTop = 0;
 
     const close = h('div', {
       style: {
@@ -385,21 +442,39 @@ class RoomPanelCard extends HTMLElement {
     this._sheet.hidden = false;
     // Next frame, so the opacity transition has a starting value to animate from.
     requestAnimationFrame(() => this._sheet.classList.add('shown'));
-    if (this._saver) this._saver.suspend();
+    if (this._saver) this._saver.poke();
   }
 
-  closeSheet() {
+  /** `instant` skips the fade — used when the screensaver takes over. */
+  closeSheet(instant) {
     if (!this._sheet || this._sheet.hidden) return;
+    this._runSheetOnClose();
     this._sheet.classList.remove('shown');
-    setTimeout(() => {
+    const finish = () => {
+      this._sheetCloseT = null;
       this._sheet.hidden = true;
       while (this._sheetPanel.firstChild) this._sheetPanel.removeChild(this._sheetPanel.firstChild);
-    }, 220);
-    if (this._saver) this._saver.resume();
+    };
+    if (this._sheetCloseT) clearTimeout(this._sheetCloseT);
+    if (instant) finish();
+    else this._sheetCloseT = setTimeout(finish, 220);
+    if (this._saver) this._saver.poke();
   }
 
+  _runSheetOnClose() {
+    const fn = this._sheetOnClose;
+    this._sheetOnClose = null;
+    if (!fn) return;
+    try {
+      fn();
+    } catch (err) {
+      console.error('room-panel-card: sheet onClose failed', err);
+    }
+  }
+
+  /** True while a sheet is showing (and not already on its way out). */
   get sheetOpen() {
-    return this._sheet && !this._sheet.hidden;
+    return !!this._sheet && !this._sheet.hidden && !this._sheetCloseT;
   }
 
   /** Re-read live state into an open sheet after a service call. */
@@ -445,7 +520,6 @@ class Screensaver {
     this.cfg = cfg;
     this.idleMs = (cfg.idle === undefined ? 180 : cfg.idle) * 1000;
     this.visible = false;
-    this.suspended = false;
     this._idleTimer = null;
     this._tick = null;
     this._shownAt = 0;
@@ -521,35 +595,34 @@ class Screensaver {
   }
 
   start() {
+    // Bound to the shadow root, which outlives this instance when the card
+    // editor replaces the config — so keep the handler to unbind in destroy().
     const root = this.panel.shadowRoot;
-    const reset = () => this.poke();
-    root.addEventListener('pointerdown', reset, { passive: true });
-    root.addEventListener('touchstart', reset, { passive: true });
+    this._root = root;
+    this._reset = () => this.poke();
+    root.addEventListener('pointerdown', this._reset, { passive: true });
+    root.addEventListener('touchstart', this._reset, { passive: true });
     this.poke();
   }
 
   /** Reset the idle countdown. */
   poke() {
-    if (this.visible || this.suspended) return;
+    if (this.visible || this._dead) return;
     if (this._idleTimer) clearTimeout(this._idleTimer);
     if (this.idleMs <= 0) return;
     this._idleTimer = setTimeout(() => this.show(), this.idleMs);
   }
 
-  suspend() {
-    this.suspended = true;
-    if (this._idleTimer) clearTimeout(this._idleTimer);
-    this._idleTimer = null;
-  }
-
-  resume() {
-    this.suspended = false;
-    this.poke();
-  }
-
   show() {
-    if (this.visible || this.suspended || this.panel.sheetOpen) return;
+    if (this.visible || this._dead) return;
     this.visible = true;
+    // An open sheet used to hold the saver off indefinitely, so a sheet left
+    // open meant a panel that never slept — the same static frame for hours,
+    // which is exactly what the saver's drift exists to prevent. Touches inside
+    // the sheet still reset the countdown; only a genuinely abandoned sheet is
+    // closed, the way a kiosk returns to home after inactivity. (visible is
+    // already set, so closeSheet's poke() does not re-arm the countdown.)
+    if (this.panel.sheetOpen) this.panel.closeSheet(true);
     this._shownAt = Date.now();
     this.render();
     this.overlay.hidden = false;
@@ -649,10 +722,30 @@ class Screensaver {
     setStyle(el, 'transform', 'translate3d(' + x.toFixed(1) + 'px, ' + y.toFixed(1) + 'px, 0)');
   }
 
-  destroy() {
+  /**
+   * Stop every timer. Reversible: the next poke() re-arms the countdown. If the
+   * saver was up it is dropped instantly — a visible saver with no clock tick
+   * would sit on a stale time until someone touched it.
+   */
+  pause() {
     this._stopTick();
     if (this._idleTimer) clearTimeout(this._idleTimer);
     this._idleTimer = null;
+    if (this.visible) {
+      this.visible = false;
+      this.overlay.classList.remove('shown');
+      this.overlay.hidden = true;
+    }
+  }
+
+  /** Permanent — only when the card's config is replaced and this instance is discarded. */
+  destroy() {
+    this._dead = true;
+    this.pause();
+    if (this._root && this._reset) {
+      this._root.removeEventListener('pointerdown', this._reset);
+      this._root.removeEventListener('touchstart', this._reset);
+    }
   }
 }
 

@@ -17,7 +17,7 @@
  * ============================================================================
  */
 
-export const VERSION = '7.0.0';
+export const VERSION = '7.1.0';
 
 /* ==========================================================================
  * 1. DOM helpers
@@ -80,6 +80,9 @@ export function setStyle(el, prop, value) {
 }
 
 export const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+/** A length in design units: U(24) is 24px on the 1280-wide TSS-770. */
+export const U = (n) => 'calc(' + n + ' * var(--u))';
 
 /** "1:23:45" / "4:07" from seconds. */
 export function fmtTime(sec) {
@@ -159,7 +162,63 @@ export function weatherLabel(s) {
 }
 
 /* ==========================================================================
- * 2. Touch
+ * 2. Optimistic state
+ * ==========================================================================
+ * A tap should repaint the control the instant it lands, not when HA gets
+ * round to echoing the new state back. The Mitsubishi heads in particular take
+ * a second or more to report through ESPHome, and a selection that does not
+ * move for that long reads as "the tap didn't register".
+ *
+ * Pending holds what the user just asked for. get(actual) returns that value
+ * until HA confirms it or the hold lapses, then the real one. On lapse it calls
+ * onExpire so the owner can repaint — which is what makes a failed command snap
+ * back to the truth instead of leaving a lie on screen. One short timer per tap,
+ * nothing at rest.
+ */
+export class Pending {
+  constructor(ms, onExpire) {
+    this.ms = ms;
+    this.onExpire = onExpire;
+    this.value = undefined;
+    this.until = 0;
+    this._t = null;
+  }
+
+  set(value) {
+    this.value = value;
+    this.until = Date.now() + this.ms;
+    if (this._t) clearTimeout(this._t);
+    this._t = setTimeout(() => {
+      this._t = null;
+      this.until = 0;
+      if (this.onExpire) this.onExpire();
+    }, this.ms + 20);
+  }
+
+  /** True while a request is outstanding. */
+  get active() {
+    return this.until > 0 && Date.now() <= this.until;
+  }
+
+  /** The value to display, given what HA currently reports. */
+  get(actual) {
+    if (!this.until) return actual;
+    if (String(actual) === String(this.value) || Date.now() > this.until) {
+      this.clear();
+      return actual;
+    }
+    return this.value;
+  }
+
+  clear() {
+    this.until = 0;
+    if (this._t) clearTimeout(this._t);
+    this._t = null;
+  }
+}
+
+/* ==========================================================================
+ * 3. Touch
  * ========================================================================== */
 
 /**
@@ -245,14 +304,143 @@ export function tappable(el, handler, opts) {
   return el;
 }
 
+/* ---- selectable controls ------------------------------------------------ */
+
+/**
+ * A set of mutually exclusive buttons whose selection repaints in place.
+ *
+ * The sheets used to bake "selected" into each button's inline style when they
+ * opened, and nothing ever repainted them — tap LOW in the climate sheet and
+ * AUTO stayed lit until the sheet was closed and reopened. This keeps refs and
+ * exposes set(), so the group repaints the moment it is tapped and again
+ * whenever HA reports.
+ *
+ *   options    [{ id, name, icon?, color? }]
+ *   o.cols     grid columns (default: one row)
+ *   o.height   button height, in u
+ *   o.font     font size, in u
+ *   o.look     'fill'  solid option colour (default)
+ *              'ink'   inverted text colour — for neutral choices like fan speed
+ *              'tint'  a wash of the option colour
+ *   o.onPick   (option) => void, called after the group has repainted itself
+ */
+export function choiceGroup(options, o) {
+  const cfg = o || {};
+  const items = [];
+  const group = {
+    el: null,
+    value: undefined,
+    set(v) {
+      this.value = v;
+      for (let i = 0; i < items.length; i++) {
+        paintChoice(items[i], v !== undefined && v !== null && String(items[i].opt.id) === String(v), cfg.look);
+      }
+    },
+    setDisabled(off) {
+      setStyle(this.el, 'opacity', off ? '0.3' : '1');
+      setStyle(this.el, 'pointer-events', off ? 'none' : 'auto');
+    }
+  };
+
+  options.forEach((opt) => {
+    const ic = opt.icon ? icon(opt.icon, U(cfg.iconSize || 22), opt.color || 'var(--text-2)') : null;
+    const el = h('button', {
+      class: 'btn',
+      style: { height: U(cfg.height || 60), 'font-size': U(cfg.font || 17), gap: U(8), 'min-width': '0' }
+    }, [ic, h('span', { text: opt.name })]);
+    const item = { opt: opt, el: el, ic: ic };
+    tappable(el, () => {
+      group.set(opt.id);
+      if (cfg.onPick) cfg.onPick(opt);
+    }, { scale: 0.93, guard: cfg.guard });
+    items.push(item);
+  });
+
+  group.el = h('div', {
+    style: {
+      display: 'grid',
+      'grid-template-columns': 'repeat(' + (cfg.cols || options.length) + ', minmax(0, 1fr))',
+      gap: U(cfg.gap || 12)
+    }
+  }, items.map((i) => i.el));
+  group.set(cfg.value);
+  return group;
+}
+
+/** Paint one choice button. Exported for multi-select rows built by hand. */
+export function paintChoice(item, sel, look) {
+  const c = item.opt.color || ACCENT.primary;
+  let bg;
+  let fg;
+  let border;
+  let icCol;
+  let shadow = 'none';
+  if (look === 'ink') {
+    bg = sel ? 'var(--text)' : 'var(--card-2)';
+    fg = sel ? 'var(--card)' : 'var(--text-2)';
+    border = sel ? '1px solid var(--text)' : '1px solid var(--border)';
+    icCol = fg;
+  } else if (look === 'tint') {
+    bg = sel ? c + '33' : 'var(--card-2)';
+    fg = sel ? c : 'var(--text)';
+    border = sel ? '1.5px solid ' + c : '1px solid var(--border)';
+    icCol = sel ? c : 'var(--text-2)';
+  } else {
+    bg = sel ? c : 'var(--card-2)';
+    fg = sel ? '#FFFFFF' : 'var(--text)';
+    border = '1px solid ' + (sel ? c : 'var(--border)');
+    icCol = sel ? '#FFFFFF' : item.opt.color || 'var(--text-2)';
+    if (sel) shadow = '0 ' + U(4) + ' ' + U(14) + ' ' + c + '66';
+  }
+  setStyle(item.el, 'background', bg);
+  setStyle(item.el, 'color', fg);
+  setStyle(item.el, 'border', border);
+  setStyle(item.el, 'box-shadow', shadow);
+  if (item.ic) setStyle(item.ic, 'color', icCol);
+}
+
+/**
+ * An on/off button that repaints in place. Flips itself on tap, then calls
+ * onTap(newValue); set() lets the owner correct it from HA state.
+ */
+export function toggleButton(label, iconName, onTap, o) {
+  const cfg = o || {};
+  const ic = icon(iconName, U(22), 'var(--text-2)');
+  const el = h('button', {
+    class: 'btn',
+    style: { height: U(cfg.height || 60), 'font-size': U(cfg.font || 17), gap: U(10) }
+  }, [ic, h('span', { text: label })]);
+  const t = {
+    el: el,
+    on: false,
+    set(on) {
+      this.on = !!on;
+      const c = ACCENT.primary;
+      setStyle(el, 'background', on ? c + '28' : 'var(--card-2)');
+      setStyle(el, 'color', on ? c : 'var(--text-2)');
+      setStyle(el, 'border', on ? '1px solid ' + c : '1px solid var(--border)');
+      setStyle(ic, 'color', on ? c : 'var(--text-2)');
+    }
+  };
+  tappable(el, () => {
+    t.set(!t.on);
+    onTap(t.on);
+  }, { scale: 0.95 });
+  t.set(!!cfg.value);
+  return t;
+}
+
 /* ==========================================================================
- * 3. Theme
+ * 4. Theme
  * ========================================================================== */
 
 export const THEMES = {
   dark: {
     '--bg': '#09090C',
     '--card': 'rgba(26, 26, 36, 0.95)',
+    // Sheets sit over live content, so they must be opaque: at --card's 0.95
+    // the hero temperature ghosted through the dark-mode sheet.
+    '--sheet': '#1A1A24',
     '--card-2': 'rgba(255, 255, 255, 0.06)',
     '--card-3': 'rgba(255, 255, 255, 0.09)',
     '--border': 'rgba(255, 255, 255, 0.08)',
@@ -268,6 +456,7 @@ export const THEMES = {
   light: {
     '--bg': '#F2F2F7',
     '--card': '#FFFFFF',
+    '--sheet': '#FFFFFF',
     '--card-2': 'rgba(0, 0, 0, 0.05)',
     '--card-3': 'rgba(0, 0, 0, 0.04)',
     '--border': 'rgba(0, 0, 0, 0.08)',
@@ -296,8 +485,36 @@ export const ACCENT = {
   primary: '#00B0DF'
 };
 
+/*
+ * Climate vocabulary, shared by the climate section and its scheduler. Lives
+ * here rather than in panel-sections so panel-schedule can use it without the
+ * two importing each other. Must stay below ACCENT: these are evaluated at
+ * module load, and ACCENT is a const.
+ */
+export const HVAC_MODES = [
+  { id: 'cool', name: 'COOL', icon: 'mdi:snowflake', color: ACCENT.cool },
+  { id: 'heat', name: 'HEAT', icon: 'mdi:fire', color: ACCENT.heat },
+  { id: 'auto', name: 'AUTO', icon: 'mdi:autorenew', color: ACCENT.auto },
+  { id: 'dry', name: 'DRY', icon: 'mdi:water-percent', color: ACCENT.dry },
+  { id: 'fan_only', name: 'FAN', icon: 'mdi:fan', color: ACCENT.fan_only },
+  { id: 'off', name: 'OFF', icon: 'mdi:power', color: ACCENT.off }
+];
+export const FAN_SPEEDS = [
+  { id: 'auto', name: 'AUTO' },
+  { id: 'low', name: 'LOW' },
+  { id: 'medium', name: 'MED' },
+  { id: 'high', name: 'HIGH' }
+];
+/** Modes where a single target temperature is not meaningful. */
+export const NO_SETPOINT = ['auto', 'fan_only', 'off'];
+
+export function modeDef(id) {
+  for (let i = 0; i < HVAC_MODES.length; i++) if (HVAC_MODES[i].id === id) return HVAC_MODES[i];
+  return HVAC_MODES[HVAC_MODES.length - 1];
+}
+
 /* ==========================================================================
- * 4. Stylesheet — built once, adopted once
+ * 5. Stylesheet — built once, adopted once
  * ========================================================================== */
 
 export const CSS = `
@@ -486,7 +703,7 @@ export const CSS = `
 #sheet[hidden] { display: none; }
 #sheet.shown { opacity: 1; }
 #sheet-panel {
-  background: var(--card);
+  background: var(--sheet);
   border: 1px solid var(--border);
   border-radius: calc(28 * var(--u));
   box-shadow: var(--shadow-lift);
@@ -528,7 +745,6 @@ export const CSS = `
 /* Children never take pointer events, so a tap anywhere lands on #saver. */
 #saver > * { pointer-events: none; }
 
-/* Drift layer: transform-only, long ease so the movement is imperceptible. */
 /* Drift layer: transform-only, long ease so the movement is imperceptible.
    Also the centring container — a single centred stack reads far better at
    distance than the old left/right split, which wasted the top and bottom
@@ -622,7 +838,7 @@ export const CSS = `
 `;
 
 /* ==========================================================================
- * 5. Global CSS — written once, never re-derived
+ * 6. Global CSS — written once, never re-derived
  * ==========================================================================
  * v6 pinned the layout with a recursive shadow-DOM walk re-run on a timer plus
  * a MutationObserver on document.body. Neither is needed: HA's chrome is hidden
@@ -660,7 +876,7 @@ export function tryConstructSheet(css) {
 }
 
 /* ==========================================================================
- * 6. Section base class
+ * 7. Section base class
  * ========================================================================== */
 
 export class Section {
@@ -698,11 +914,16 @@ export class Section {
   call(domain, service, data) {
     return this.panel.callService(domain, service, data);
   }
+  /** REST call to HA's /api/. Rejects with a readable message; see panel.callApi. */
+  callApi(method, path, data) {
+    return this.panel.callApi(method, path, data);
+  }
   get states() {
     return this.panel.states;
   }
-  openSheet(title, iconName, body) {
-    return this.panel.openSheet(title, iconName, body);
+  /** `onClose` runs when this sheet is closed or replaced by another one. */
+  openSheet(title, iconName, body, onClose) {
+    return this.panel.openSheet(title, iconName, body, onClose);
   }
   closeSheet() {
     this.panel.closeSheet();

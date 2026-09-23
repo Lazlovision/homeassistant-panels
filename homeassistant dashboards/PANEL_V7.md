@@ -39,6 +39,7 @@ homeassistant dashboards/
 ├── panel/
 │   ├── panel-base.js       helpers, theme tokens, stylesheet, Section base class
 │   ├── panel-sections.js   the section catalogue  ← add new section types here
+│   ├── panel-schedule.js   HVAC schedules: model, HA automation codec, list + editor UI
 │   └── panel-core.js       the custom element + screensaver  ← entry point
 ├── rooms/
 │   ├── office.yaml         reference room (deployed)
@@ -110,12 +111,13 @@ takes the leftover space in its column.
 | `air` | purifier pill + control sheet | `fan`, `pm25`, `pm1`, `pm10`, `particles`, `filter`, `led`, `lock` |
 | `scenes` | scene row with active-state highlight | `items[].name/icon/actions/match` |
 | `lights` | light list with brightness | `scroll`, `items[].entity/name/icon/accent/color` |
-| `climate` | hero temp, ± setpoint, range, chips → sheet | `entity`, `vane`, `night_mode`, `min`, `max`, `step`, `power`*, `isee`* |
+| `climate` | hero temp, ± setpoint, range, chips → sheet, schedules | `entity`, `vane`, `night_mode`, `min`, `max`, `step`, `power`*, `isee`*, `schedules` |
 | `media` | transport bar | `entities`, `hide_when_idle`, `enrich: plex` |
-
-<sub>* sheet-only — see "Climate layout" below.</sub>
 | `vacuum` | vacuum status + actions | `entity`, `status`, `battery`, `room` |
 | `climate-all` | whole-home HVAC presets | `rooms[]`, `presets[]` |
+
+<sub>* sheet-only — see "Climate layout" below. `schedules` defaults to on; `schedules: false`
+hides the chip and the sheet button — see "HVAC schedules" below.</sub>
 
 ### Notable options
 
@@ -171,6 +173,57 @@ marker so you can see which way the room is heading.
 10mm — the floor for a fingertip, not comfortable on a wall panel you reach for
 without looking.
 
+The fourth chip is the schedule chip: the next scheduled start time, tinted with the mode
+it will switch to; while a window with an end time is running, the end time instead
+(clock-end icon); "SCHEDULE" when nothing is scheduled. Tapping it opens the schedule list.
+
+### HVAC schedules
+
+"At 5:00 PM set COOL 22°, fan LOW — and at 11:00 PM put it back how it was." Created from
+the schedule chip, or **Schedules** in the climate sheet. Code: `panel/panel-schedule.js`.
+
+**Each schedule is a Home Assistant automation**, written through HA's config API (the one
+the automation editor uses) with id `panel_hvac_<climate object id>_<base36 time>`. So:
+
+- HA runs them — they fire while the panel sleeps, reloads or is unplugged, and several
+  panels can never double-fire one. They are listed, with traces, under
+  **Settings → Automations**, which is where to look if one misfires.
+- **The panel's HA user must be an admin** (the config API requires it). `office_panel` is;
+  `hall_panel` is not, but the hallway has no `climate` section. A non-admin panel shows
+  "needs administrator rights" in the sheet instead of failing silently.
+- The on/off switch in the list is just `automation.turn_on/turn_off`.
+
+What a schedule does:
+
+| | |
+|---|---|
+| Start | on the chosen days: set mode (+ setpoint for COOL/HEAT/DRY, in one `set_temperature` call like the scene buttons), then fan speed unless KEEP |
+| Then: No end | nothing more |
+| Then: Restore | at the end time, put back what was there at the start (see below) |
+| Then: Turn off | at the end time, `set_hvac_mode: off` |
+
+A window may cross midnight (Fri 22:00 → 02:00): the end step checks the weekday the window
+*started* on, and never fires for a window that did not start.
+
+**Restore** snapshots the unit with `scene.create` at the start, re-applies it at the end,
+then deletes it. What is kept depends on how the unit was set, so a restore never sends a
+setpoint or fan speed to an idle unit:
+
+- was **off** → restore sends only "off"
+- was **AUTO/FAN** → mode and fan speed, no setpoint (the same rule the card follows)
+- otherwise → a full snapshot
+
+Snapshots are in memory. **If HA restarts inside a window, there is nothing to restore** and
+the end step does nothing rather than guess. "Turn off" does not depend on a snapshot.
+
+**Editing.** The schedule is stored verbatim in the automation's `variables.panel_schedule`
+and the triggers/actions are generated from it — the panel never parses actions back.
+Saving from the panel rewrites the automation. If you hand-edit one in HA and want to keep
+the edit, delete `panel_schedule`: the panel then lists it read-only (on/off and delete only).
+
+Verified against live HA 2026.7.3 with `validate_config` and `render_template` (read-only);
+not yet run end-to-end on the live system.
+
 ---
 
 ## 5. Scaling to the TSS-1070
@@ -204,11 +257,25 @@ class MySection extends Section {
 }
 ```
 
-Available on `this`: `call(domain, service, data)`, `states`, `openSheet(title, icon,
-bodyNode)`, `closeSheet()`, `panel.moreInfo(entityId)`.
+Available on `this`: `call(domain, service, data)`, `callApi(method, path, data)` (REST;
+rejects with a readable message), `states`, `openSheet(title, icon, bodyNode, onClose)`,
+`closeSheet()`, `panel.moreInfo(entityId)`, `panel.rewatch()` (if `watches()` changes at
+runtime).
 
 Use `setText` / `setStyle` from `panel-base.js` rather than assigning directly — they
 skip the write when the value is unchanged, which is most of the time.
+
+**Every tap must repaint at once.** Don't wait for HA to echo state back: the Mitsubishi
+heads take a second or more through ESPHome, and a control that doesn't move for that
+long reads as "the tap didn't register". Use `Pending` (panel-base): `set(v)` on tap,
+`get(actual)` when painting. It returns the requested value until HA reports it or the hold
+lapses, then calls `onExpire` so a command that never landed snaps back to the truth.
+
+For sheets, don't bake "selected" into styles at open — that was the v7.0 HVAC sheet bug
+(tap LOW, AUTO stayed lit until the sheet was reopened). Build with `choiceGroup` /
+`toggleButton`, keep the refs, pass `openSheet(title, icon, body, onClose)` an `onClose` that
+drops them, and repaint from `update()` while they exist. The climate and air sections do
+exactly this.
 
 If a section starts anything that outlives a render — a timer, a listener bound outside
 its own DOM — override `destroy()` to release it. The card calls it on disconnect and on
@@ -223,6 +290,8 @@ The rule is that nothing runs unless it is both visible and changing:
 | header clock | 1/min, minute-aligned | always |
 | screensaver clock + drift | 1/min, minute-aligned | only while the saver is visible |
 | media position | 1/s | only while a player is `playing` **and** the saver is hidden |
+| schedule chip | one-shot, at the next schedule event | while an enabled schedule exists |
+| `Pending` holds | one-shot, 2.5–6 s after a tap | only after a tap, until HA confirms |
 
 The media ticker writes two text nodes and one input value per tick, and only when they
 differ. That is what stops the timeline reading as frozen: `media_position` is a snapshot
@@ -246,6 +315,11 @@ specific failures rather than guarded after the fact.
 | Dismissed itself | Chromium WebView emits synthetic `click` on text changes; the ticking clock triggered dismissal | The overlay never listens for `click` — only `pointerdown`, `touchend` and `mouseup`. |
 | Work continued behind it | Media bar kept re-rendering until an `_ssIsVisible` guard was bolted on | `_flush()` returns early while visible; only the saver's own readouts refresh. |
 | Physical touches ignored | Crestron's wrapper dispatches with `event.isTrusted === false` | Nothing ever filters on `isTrusted`. |
+
+**An open sheet no longer holds the saver off.** It used to suspend it indefinitely, so a
+sheet left open meant a panel that never slept. Touches inside a sheet still reset the
+countdown; a sheet left untouched for the full idle time is closed and the saver shows —
+the kiosk "return to home after inactivity" behaviour.
 
 Also: the clock interval is aligned to the minute boundary so it fires 60 times an hour
 rather than 120, and the minimum-display guard is 300 ms rather than v6's 1500 ms — that
