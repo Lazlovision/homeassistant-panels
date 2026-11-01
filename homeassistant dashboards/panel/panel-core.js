@@ -778,20 +778,40 @@ class Screensaver {
 
   render() {
     const states = this.panel.states;
-    const now = new Date();
     const DAYS = ['SUNDAY', 'MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY'];
     const MONTHS = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
 
-    let hrs = now.getHours();
-    const mins = now.getMinutes();
-    const ampm = hrs >= 12 ? 'PM' : 'AM';
-    hrs = hrs % 12;
-    if (hrs === 0) hrs = 12;
-
-    const e = this._els;
-    setText(e.clock, hrs + ':' + (mins < 10 ? '0' : '') + mins);
-    setText(e.ampm, ampm);
-    setText(e.date, DAYS[now.getDay()] + ', ' + MONTHS[now.getMonth()] + ' ' + now.getDate());
+    // The clock shows HA's wall time (time_date sensors), not this device's
+    // clock: BC went to permanent Pacific time in 2026 while the touch panel's
+    // zone still shifts seasonally, so the two drift apart at every US
+    // transition. The sensor strings come pre-converted from HA, so this
+    // WebView's (stale) tz database is never consulted.
+    const timeEnt = states['sensor.time'];
+    const dateEnt = states['sensor.date'];
+    const tm = timeEnt && timeEnt.state && timeEnt.state.match(/^(\d{1,2}):(\d{2})$/);
+    const dm = dateEnt && dateEnt.state && dateEnt.state.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (tm && dm) {
+      let hrs = parseInt(tm[1], 10);
+      const ampm = hrs >= 12 ? 'PM' : 'AM';
+      hrs = hrs % 12;
+      if (hrs === 0) hrs = 12;
+      const d = new Date(Date.UTC(+dm[1], +dm[2] - 1, +dm[3]));
+      const e = this._els;
+      setText(e.clock, hrs + ':' + tm[2]);
+      setText(e.ampm, ampm);
+      setText(e.date, DAYS[d.getUTCDay()] + ', ' + MONTHS[d.getUTCMonth()] + ' ' + d.getUTCDate());
+    } else {
+      const now = new Date();
+      let hrs = now.getHours();
+      const mins = now.getMinutes();
+      const ampm = hrs >= 12 ? 'PM' : 'AM';
+      hrs = hrs % 12;
+      if (hrs === 0) hrs = 12;
+      const e = this._els;
+      setText(e.clock, hrs + ':' + (mins < 10 ? '0' : '') + mins);
+      setText(e.ampm, ampm);
+      setText(e.date, DAYS[now.getDay()] + ', ' + MONTHS[now.getMonth()] + ' ' + now.getDate());
+    }
 
     const climate = this.cfg.climate;
     const cur = attrOf(states, climate, 'current_temperature', null);

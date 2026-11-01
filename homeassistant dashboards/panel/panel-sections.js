@@ -144,6 +144,20 @@ class HeaderSection extends Section {
 
   _startClock() {
     const draw = () => {
+      // HA's wall time (sensor.time), not this device's clock: BC went to
+      // permanent Pacific time in 2026 while the touch panel's zone still
+      // shifts seasonally. The sensor string arrives pre-converted from HA,
+      // so this WebView's (stale) tz database is never consulted.
+      const ent = this.panel.states['sensor.time'];
+      const m = ent && ent.state && ent.state.match(/^(\d{1,2}):(\d{2})$/);
+      if (m) {
+        let hrs = parseInt(m[1], 10);
+        const ampm = hrs >= 12 ? 'PM' : 'AM';
+        hrs = hrs % 12;
+        if (hrs === 0) hrs = 12;
+        setText(this._r.clock, hrs + ':' + m[2] + ' ' + ampm);
+        return;
+      }
       const now = new Date();
       let hrs = now.getHours();
       const mins = now.getMinutes();
