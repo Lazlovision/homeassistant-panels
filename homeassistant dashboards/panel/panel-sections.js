@@ -1850,6 +1850,70 @@ class MediaSection extends Section {
     return null;
   }
 
+  /**
+   * Fetch the Plex server's live session — the data source for in-app playback,
+   * which no HA entity sees (see update). One in-flight fetch at a time; a
+   * stored snapshot is reused while younger than 60s, so the 1s ticker causes
+   * no traffic and a re-fetch only re-anchors the position.
+   */
+  _plexSession(ent) {
+    this._session = this._session || null;
+    const fresh = this._session && this._session.ent === ent.entity_id
+      && Date.now() - this._session.at < 60000;
+    if (fresh || this._sessionPending) return;
+    const host = PLEX_BASE.replace(/^https?:\/\//, '');
+    const tok = PLEX_TOKEN;
+    if (!host || !tok) return;
+
+    this._sessionPending = true;
+    // http, not https: Plex serves a self-signed cert on :32400 that the panel
+    // WebView rejects.
+    fetch('http://' + host + '/status/sessions?X-Plex-Token=' + tok)
+      .then((r) => r.text())
+      .then((xml) => {
+        const doc = new DOMParser().parseFromString(xml, 'text/xml');
+        let node = null;
+        for (const v of doc.querySelectorAll('Video')) {
+          if (v.getAttribute('title') || v.getAttribute('grandparentTitle')) {
+            node = v;
+            break;
+          }
+        }
+        if (!node) {
+          this._session = null;
+          return;
+        }
+        const g = (n) => node.getAttribute(n) || '';
+        let title;
+        let sub;
+        if (g('grandparentTitle')) {
+          title = g('grandparentTitle');
+          const s = g('parentIndex');
+          const e = g('index');
+          sub = (s && e ? 'S' + s + ':E' + e : '') + (g('title') ? (s && e ? ' • ' : '') + g('title') : '');
+        } else {
+          title = g('title');
+          sub = g('year') ? 'Plex • movie (' + g('year') + ')' : 'Plex';
+        }
+        if (!title) return;
+        this._session = {
+          ent: ent.entity_id,
+          title, sub,
+          art: g('art') || g('grandparentArt') || '',
+          dur: parseFloat(g('duration')) / 1000, // session times are ms
+          off: parseFloat(g('viewOffset')) / 1000,
+          at: Date.now()
+        };
+        // Render the result if the bar still shows this player.
+        const live = this._active(this.states);
+        if (live && live.entity_id === ent.entity_id) this.update(this.states);
+      })
+      .catch(() => {})
+      .then(() => {
+        this._sessionPending = false;
+      });
+  }
+
   update(st) {
     const ent = this._active(st);
     const bar = this._r.bar;
@@ -1864,6 +1928,17 @@ class MediaSection extends Section {
     if (!ent) return;
 
     const a = ent.attributes || {};
+
+    // -- in-app Plex playback -------------------------------------------------
+    // This Plex client often plays without using its Cast receiver, in which
+    // case the cast entity stays off and the androidtv entity carries only the
+    // foreground app id. With `enrich: plex` we render from the server's live
+    // session instead (title, episode, art, position).
+    const inAppPlex = this.config.enrich === 'plex' && ent.state === 'on'
+      && /plex/i.test(a.app_id || '') && !a.media_title && !a.media_content_id;
+    if (!inAppPlex) this._session = null;
+    if (inAppPlex) this._plexSession(ent);
+    const sess = inAppPlex && this._session && this._session.ent === ent.entity_id ? this._session : null;
 
     // -- title / subtitle ---------------------------------------------------
     // Built purely from HA attributes. v6 fetched Plex metadata directly from
@@ -1908,13 +1983,23 @@ class MediaSection extends Section {
       }
     }
 
+    // A live session's values win: the entity offers nothing but the app id.
+    if (sess) {
+      title = sess.title;
+      sub = sess.sub;
+    } else if (inAppPlex) {
+      // The fetch is in flight; show the player name until it lands.
+      title = a.friendly_name || 'Plex';
+      sub = 'Plex';
+    }
+
     setText(this._r.title, title);
     setText(this._r.sub, sub);
 
     // -- artwork ------------------------------------------------------------
     // src is assigned only when the URL actually changes; v6 rebuilt the <img>
     // on every media tick, forcing a re-decode.
-    let url = a.entity_picture || null;
+    let url = (sess && sess.art) ? sess.art : (a.entity_picture || null);
     if (url && url.indexOf('https://') === 0 && this.config.downgrade_art !== false) {
       // Plex serves a self-signed cert on :32400 that the panel WebView rejects.
       url = url.replace(/^https:\/\//, 'http://');
@@ -1964,11 +2049,15 @@ class MediaSection extends Section {
    */
   _paintProgress(ent) {
     const a = ent.attributes || {};
-    const dur = parseFloat(a.media_duration) || 0;
+    // In-app playback has no media attributes; the live session snapshot
+    // carries duration and position instead.
+    const sess = this._session && this._session.ent === ent.entity_id && !a.media_duration
+      ? this._session : null;
+    const dur = sess ? sess.dur : (parseFloat(a.media_duration) || 0);
 
-    const base = this._positionBase(ent);
+    const base = sess ? { pos: sess.off, at: sess.at } : this._positionBase(ent);
     let position = base.pos;
-    if (ent.state === 'playing') {
+    if (ent.state === 'playing' || sess) {
       const since = (Date.now() - base.at) / 1000;
       // Guard against a bogus/stale anchor running the counter away.
       if (since > 0 && since < 86400) position += since;
@@ -2025,18 +2114,21 @@ class MediaSection extends Section {
    * in panel-core still holds.
    */
   _syncTicker(ent) {
-    const playing = !!ent && ent.state === 'playing';
+    const live = (e) => !!e && (e.state === 'playing'
+      || (this._session && this._session.ent === e.entity_id && e.state === 'on'));
+
+    const playing = live(ent);
 
     if (playing && !this._tick) {
       this._tick = setInterval(() => {
         const saver = this.panel._saver;
         if (saver && saver.visible) return;
-        const live = this._active(this.states);
-        if (!live || live.state !== 'playing') {
-          this._syncTicker(live);
+        const now = this._active(this.states);
+        if (!live(now)) {
+          this._syncTicker(now);
           return;
         }
-        this._paintProgress(live);
+        this._paintProgress(now);
       }, 1000);
     } else if (!playing && this._tick) {
       clearInterval(this._tick);

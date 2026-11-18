@@ -163,6 +163,10 @@ views:
         entities:
         - media_player.the_moon
         - media_player.living_room_speaker
+        # Last: the Shield's androidtv view. The Plex app sometimes plays in-app,
+        # bypassing the Cast receiver above; then this entity is all HA sees,
+        # and the bar renders from the server's live session (enrich: plex).
+        - media_player.the_moon_2
         hide_when_idle: false   # office keeps the bar; set true to reclaim 80px
         # This Plex client leaves media_title empty, so ask the Plex server for
         # the real title. Token is read from entity_picture at runtime, never
