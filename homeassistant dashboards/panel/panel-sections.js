@@ -276,11 +276,29 @@ class HeaderSection extends Section {
       return tile;
     });
 
+    const sleepBtn = this.panel._saver
+      ? h('div', {
+          style: {
+            display: 'flex', 'align-items': 'center', 'justify-content': 'center', gap: U(12),
+            'min-height': U(64), 'border-radius': U(18),
+            background: 'var(--card-2)', border: '1px solid var(--border)'
+          }
+        }, [
+          icon('mdi:power-sleep', U(26), ACCENT.primary),
+          h('div', {
+            style: { 'font-size': U(20), 'font-weight': '800', color: 'var(--text)' },
+            text: 'Start screensaver'
+          })
+        ])
+      : null;
+    if (sleepBtn) tappable(sleepBtn, () => this.panel.sleep(), { scale: 0.97 });
+
     const body = h('div', { style: { display: 'flex', 'flex-direction': 'column', gap: U(12) } }, [
       h('div', {
         style: { display: 'grid', 'grid-template-columns': 'repeat(2, minmax(0, 1fr))', gap: U(14) }
       }, tiles),
       err,
+      sleepBtn,
       h('div', {
         style: { 'font-size': U(15), 'font-weight': '600', color: 'var(--text-3)', 'text-align': 'center' },
         text: 'The panel comes back to its own room when it goes to sleep. ' +

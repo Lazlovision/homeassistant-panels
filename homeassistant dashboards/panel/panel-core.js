@@ -143,6 +143,18 @@ class RoomPanelCard extends HTMLElement {
     if (this._saver) this._saver.show();
   }
 
+  /**
+   * Put the panel to sleep on demand, from the room picker. Unlike the idle
+   * timer this always returns to this panel's own room first; that is the
+   * point of the button, even where `return_home: false` keeps automatic
+   * idle on the current room.
+   */
+  sleep() {
+    if (!this._saver) return;
+    if (this.isAway) this._applyConfig(this._homeConfig);
+    if (this._saver) this._saver.show();
+  }
+
   getCardSize() {
     return 12;
   }
