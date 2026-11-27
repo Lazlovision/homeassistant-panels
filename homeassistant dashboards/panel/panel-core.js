@@ -735,8 +735,11 @@ class Screensaver {
     // already set, so closeSheet's poke() does not re-arm the countdown.)
     if (this.panel.sheetOpen) this.panel.closeSheet(true);
     this._shownAt = Date.now();
-    this.render();
+    // Unhide before painting the readouts: if a render ever throws, the
+    // overlay is still up and dismissible instead of leaving `visible` true
+    // behind a hidden overlay, which no later poke() can recover from.
     this.overlay.hidden = false;
+    this.render();
     requestAnimationFrame(() => this.overlay.classList.add('shown'));
 
     // One interval, aligned to the next minute boundary: it fires 60 times an
@@ -790,13 +793,15 @@ class Screensaver {
     const dateEnt = states['sensor.date'];
     const tm = timeEnt && timeEnt.state && timeEnt.state.match(/^(\d{1,2}):(\d{2})$/);
     const dm = dateEnt && dateEnt.state && dateEnt.state.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    // One binding for the whole function: the readouts below the clock use it
+    // too, and a per-branch const left them referencing an out-of-scope `e`.
+    const e = this._els;
     if (tm && dm) {
       let hrs = parseInt(tm[1], 10);
       const ampm = hrs >= 12 ? 'PM' : 'AM';
       hrs = hrs % 12;
       if (hrs === 0) hrs = 12;
       const d = new Date(Date.UTC(+dm[1], +dm[2] - 1, +dm[3]));
-      const e = this._els;
       setText(e.clock, hrs + ':' + tm[2]);
       setText(e.ampm, ampm);
       setText(e.date, DAYS[d.getUTCDay()] + ', ' + MONTHS[d.getUTCMonth()] + ' ' + d.getUTCDate());
@@ -807,7 +812,6 @@ class Screensaver {
       const ampm = hrs >= 12 ? 'PM' : 'AM';
       hrs = hrs % 12;
       if (hrs === 0) hrs = 12;
-      const e = this._els;
       setText(e.clock, hrs + ':' + (mins < 10 ? '0' : '') + mins);
       setText(e.ampm, ampm);
       setText(e.date, DAYS[now.getDay()] + ', ' + MONTHS[now.getMonth()] + ' ' + now.getDate());
