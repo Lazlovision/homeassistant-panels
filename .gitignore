@@ -10,9 +10,17 @@ npm-debug.log
 chrome_dash_snap_*
 
 # Temporary Scratch Scripts & Dump Files
-scratch/
-homeassistant dashboards/scratch/
+# Anchored with a leading / so it only matches the repo-root scratch dir. An
+# unanchored `scratch/` also swallowed "homeassistant dashboards/scratch/",
+# which made the negations below unreachable.
+/scratch/
+# Old throwaway scripts. Previously covered by the unanchored rule above.
+homeassistant dashboards/archive/scratch/
+# Trailing /* not / — git does not descend into an ignored directory, so
+# negation patterns for files inside a `dir/` rule never match.
+homeassistant dashboards/scratch/*
 !homeassistant dashboards/scratch/push_clean_v6.py
+!homeassistant dashboards/scratch/deploy_panel.py
 !homeassistant dashboards/scratch/office_ac_entities.json
 *.json
 !package.json

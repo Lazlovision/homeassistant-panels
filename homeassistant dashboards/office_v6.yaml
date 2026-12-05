@@ -8,7 +8,7 @@ title: Office Panel
 views:
 - title: Office
   path: office-panel
-  id: office_view_v6_clean_v6_88_1785975657
+  id: office_view_v6_clean_v6_88_1786389300
   badges: []
   type: panel
   cards:
@@ -362,7 +362,7 @@ views:
                   var popupIds = ['custom_mitsubishi_popup_overlay', 'custom_weather_popup_overlay', 'custom_blueair_popup_overlay'];
                   var popupOpen = function() { for (var i = 0; i < popupIds.length; i++) { var el = document.getElementById(popupIds[i]); if (el && el.style.display !== 'none') return true; } return false; };
                   var timeDiv, dateDiv, curTempIcon, curTempLabel, curTempDiv, setpointIcon, setpointLabel, setpointDiv, weatherIconDiv, weatherTempDiv, weatherCondDiv;
-                  var IDLE_MS = 10000; // 10 seconds for testing (set to 300000 for production)
+                  var IDLE_MS = 180000; // 3 minutes idle before screensaver
 
                   window._ssIsVisible = false;
                   window._ssIsDismissing = false;
@@ -670,6 +670,9 @@ views:
                     var nightEnt = st['switch.air_conditioner_office_night_mode'];
                     var nightState = nightEnt ? nightEnt.state === 'on' : false;
 
+                    // INTENTIONAL — do not "fix" to the office sensor. This is a multi-split system:
+                    // the living room head reports whole-system compressor draw, while the office and
+                    // bedroom heads barely register (11 W vs 728 W). LR is the meaningful number here.
                     var powerEnt = st['sensor.air_conditioner_living_room_input_power'] || st['sensor.air_conditioner_office_input_power'];
                     var powerVal = powerEnt ? Math.round(parseFloat(powerEnt.state)) + ' W' : '327 W';
 
@@ -1082,9 +1085,10 @@ views:
                   var subColor = isN ? '#9E9EA8' : '#6E6E73';
                   var borderColor = isN ? 'rgba(255, 255, 255, 0.1)' : 'rgba(0, 0, 0, 0.08)';
 
+                  // NOTE: the office Blueair only reports PM2.5. sensor.office_air_purifier_pm_1 and
+                  // sensor.office_air_purifier_pm_10 do not exist in HA — earlier revisions fell back to the
+                  // LIVING ROOM purifier's PM1/PM10, which displayed another room's air quality here.
                   var pm25 = states['sensor.office_air_purifier_pm_2_5'] ? states['sensor.office_air_purifier_pm_2_5'].state : '0';
-                  var pm1 = states['sensor.living_room_purifier_pm_1'] ? states['sensor.living_room_purifier_pm_1'].state : (states['sensor.office_air_purifier_pm_1'] ? states['sensor.office_air_purifier_pm_1'].state : '0');
-                  var pm10 = states['sensor.living_room_purifier_pm_10'] ? states['sensor.living_room_purifier_pm_10'].state : (states['sensor.office_air_purifier_pm_10'] ? states['sensor.office_air_purifier_pm_10'].state : '0');
                   var filterLife = states['sensor.office_air_purifier_filter_life'] ? states['sensor.office_air_purifier_filter_life'].state : '24';
                   
                   var fan = states['fan.office_air_purifier_fan'];
@@ -1123,18 +1127,14 @@ views:
                           <span style="font-size:14px; font-weight:800; color:${subColor}; letter-spacing:0.05em;">AIR QUALITY READINGS</span>
                           <span style="background:${aqColor}22; border:1px solid ${aqColor}66; color:${aqColor}; padding:4px 14px; border-radius:14px; font-size:14px; font-weight:800; letter-spacing:0.04em;">${aqText}</span>
                         </div>
-                        <div style="display:grid; grid-template-columns: 1fr 1fr 1fr; gap:14px; text-align:center;">
+                        <div style="display:grid; grid-template-columns: 1fr 1fr; gap:14px; text-align:center;">
                           <div style="background:${itemBg}; padding:14px 18px; border-radius:16px; border:1px solid ${borderColor};">
                             <div style="font-size:14px; font-weight:800; color:${subColor};">PM2.5</div>
                             <div style="font-size:30px; font-weight:800; color:${aqColor}; margin-top:2px;">${pm25} <span style="font-size:15px;">µg/m³</span></div>
                           </div>
                           <div style="background:${itemBg}; padding:14px 18px; border-radius:16px; border:1px solid ${borderColor};">
-                            <div style="font-size:14px; font-weight:800; color:${subColor};">PM1.0</div>
-                            <div style="font-size:30px; font-weight:800; color:${textColor}; margin-top:2px;">${pm1} <span style="font-size:15px;">µg/m³</span></div>
-                          </div>
-                          <div style="background:${itemBg}; padding:14px 18px; border-radius:16px; border:1px solid ${borderColor};">
-                            <div style="font-size:14px; font-weight:800; color:${subColor};">PM10</div>
-                            <div style="font-size:30px; font-weight:800; color:${textColor}; margin-top:2px;">${pm10} <span style="font-size:15px;">µg/m³</span></div>
+                            <div style="font-size:14px; font-weight:800; color:${subColor};">FILTER</div>
+                            <div style="font-size:30px; font-weight:800; color:${textColor}; margin-top:2px;">${filterLife}<span style="font-size:15px;">%</span></div>
                           </div>
                         </div>
                       </div>
@@ -1299,6 +1299,8 @@ views:
             entity: light.office_main_lights
             name: DAY
             icon: mdi:weather-sunny
+            triggers_update:
+            - sun.sun
             card_mod:
               style: |
                 :host(:active) .card { background: rgba(255,255,255,0.15) !important; transform: scale(0.97) !important; transition: none !important; }
@@ -1352,6 +1354,8 @@ views:
             entity: light.nanoleaf_light_panels_51_c8_ca_2
             name: NIGHT
             icon: mdi:theme-light-dark
+            triggers_update:
+            - sun.sun
             card_mod:
               style: |
                 :host(:active) .card { background: rgba(255,255,255,0.15) !important; transform: scale(0.97) !important; transition: none !important; }
@@ -1405,6 +1409,8 @@ views:
             entity: climate.air_conditioner_office_climate
             name: SLEEP
             icon: mdi:moon-waning-crescent
+            triggers_update:
+            - sun.sun
             card_mod:
               style: |
                 :host(:active) .card { background: rgba(255,255,255,0.15) !important; transform: scale(0.97) !important; transition: none !important; }
@@ -1468,6 +1474,8 @@ views:
             show_name: false
             show_icon: false
             show_state: false
+            triggers_update:
+            - sun.sun
             card_mod:
               style: |
                 :host { display: flex !important; flex-direction: column !important; }
@@ -1573,6 +1581,8 @@ views:
             show_name: false
             show_icon: false
             show_state: false
+            triggers_update:
+            - sun.sun
             card_mod:
               style: |
                 :host { display: flex !important; flex-direction: column !important; }
@@ -1962,8 +1972,14 @@ views:
                 mainSubtitle = contentType ? (appName + ' • ' + contentType.toUpperCase()) : 'Playing';
                 
                 (function(mId) {
-                  var plexToken = 'zcCxbxiYD4tGkbm7easY';
-                  var fetchUrl = 'http://10.10.10.100:32400/library/metadata/' + mId + '?X-Plex-Token=' + plexToken;
+                  // Token and Plex host are read at runtime out of the entity_picture attribute, which HA
+                  // already delivers over the authenticated websocket. Nothing secret is stored in this file.
+                  // Rotating the token in Plex takes effect here with no dashboard edit.
+                  var pic = (s && s.attributes && s.attributes.entity_picture) || '';
+                  var tokMatch = pic.match(/X-Plex-Token=([^&]+)/);
+                  var hostMatch = pic.match(/^https?:\/\/([^\/]+)/);
+                  if (!tokMatch || !hostMatch) return;
+                  var fetchUrl = 'http://' + hostMatch[1] + '/library/metadata/' + mId + '?X-Plex-Token=' + tokMatch[1];
                   fetch(fetchUrl)
                     .then(function(res) { return res.text(); })
                     .then(function(xmlText) {
@@ -2000,8 +2016,11 @@ views:
 
             if (!mainTitle) mainTitle = rawTitle || appName || friendlyName;
             if (!mainSubtitle) mainSubtitle = contentType ? (appName + ' • ' + contentType.toUpperCase()) : friendlyName;
+            // Uses entity_picture direct with an https -> http rewrite (Plex serves a self-signed cert on
+            // :32400 that the panel WebView rejects). entity_picture_local looks preferable but HA's
+            // /api/media_player_proxy/ endpoint 500s here for the same cert reason — verified 2026-08-10.
             var rawArt = (s&&s.attributes&&s.attributes.entity_picture);
-            var art = rawArt ? rawArt.replace('https://10.10.10.100:32400', 'http://10.10.10.100:32400') : null;
+            var art = rawArt ? rawArt.replace(/^https:\/\//, 'http://') : null;
 
 
             var vol = ((s&&s.attributes&&s.attributes.volume_level) !== undefined) ? Math.round(s.attributes.volume_level * 100) : 50;
